@@ -2,17 +2,17 @@
 
 use async_trait::async_trait;
 #[cfg(feature = "recall-postgres")]
-use pravah_memory::context::AssembledContext;
-use pravah_memory::context::{ContextAssembler, ContextError, ContextOptions};
+use evimora::context::AssembledContext;
+use evimora::context::{ContextAssembler, ContextError, ContextOptions};
 #[cfg(feature = "recall-postgres")]
-use pravah_memory::postgres::{RecallStore, RecallStoreError};
-use pravah_memory::{
+use evimora::postgres::{RecallStore, RecallStoreError};
+use evimora::{
     Embedding, EmbeddingProfile, EmbeddingProvider, ExtractedMemory, ExtractionRequest,
     MemoryExtractor, MemoryKind, MemoryManager, MemoryManagerError, MemoryReconciler,
     ProviderError, ReconciliationDecision, ReconciliationGroup, TemporalMetadata,
 };
 #[cfg(feature = "recall-postgres")]
-use pravah_memory::{RecallBatch, RecallError, TrackedSearch};
+use evimora::{RecallBatch, RecallError, TrackedSearch};
 use thiserror::Error;
 
 #[derive(Debug, Error)]

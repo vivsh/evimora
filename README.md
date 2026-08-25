@@ -1,16 +1,15 @@
-# Pravah Memory
+# Evimora
 
-[![Crates.io](https://img.shields.io/crates/v/pravah-memory)](https://crates.io/crates/pravah-memory)
-[![docs.rs](https://img.shields.io/docsrs/pravah-memory)](https://docs.rs/pravah-memory)
-[![License](https://img.shields.io/crates/l/pravah-memory)](LICENSE-MIT)
+[![Crates.io](https://img.shields.io/crates/v/evimora)](https://crates.io/crates/evimora)
+[![docs.rs](https://img.shields.io/docsrs/evimora)](https://docs.rs/evimora)
+[![License](https://img.shields.io/crates/l/evimora)](LICENSE-MIT)
 
-Pravah Memory turns immutable, application-scoped evidence into concise,
+Evimora turns immutable, application-scoped evidence into concise,
 searchable claims with provenance and temporal relationships. It can be used
-with [`pravah`](https://crates.io/crates/pravah), another agent runtime, or
-directly in an application.
+with any agent runtime or directly in an application.
 
 Applications own authorization, evidence normalization, scheduling, and
-retention. Pravah Memory owns extraction orchestration, immutable claims,
+retention. Evimora owns extraction orchestration, immutable claims,
 staleness propagation, reconciliation, and retrieval.
 
 ## Installation
@@ -18,7 +17,7 @@ staleness propagation, reconciliation, and retrieval.
 Enable PostgreSQL memory support:
 
 ```toml
-pravah-memory = { version = "0.1.2", features = ["postgres"] }
+evimora = { version = "0.1.0", features = ["postgres"] }
 ```
 
 Add `recall-postgres` only when the application also wants durable,
@@ -29,14 +28,14 @@ The default feature set contains backend-neutral memory values, provider
 traits, deterministic context assembly, recall receipts, and evaluation
 primitives. It does not pull in PostgreSQL, Mool, SQLx, or Tokio.
 
-Pravah Memory accepts normalized text as immutable evidence, calls your
+Evimora accepts normalized text as immutable evidence, calls your
 extractor once, embeds the resulting concise claims in a batch, and makes them
 searchable before optional background reconciliation finishes.
 
 Register the fixed table family in the application's normal Mool/Gaman schema:
 
 ```rust,ignore
-use pravah_memory::postgres::{MemoryProfile, MemorySchemaExt};
+use evimora::postgres::{MemoryProfile, MemorySchemaExt};
 
 let profile = MemoryProfile::new(
     "text-embedding-model",
@@ -164,7 +163,7 @@ or performing a telemetry write. Feed its ordinary structured results into the
 backend-neutral deterministic assembler:
 
 ```rust,ignore
-use pravah_memory::context::{ContextAssembler, ContextOptions};
+use evimora::context::{ContextAssembler, ContextOptions};
 
 let tracked = manager
     .retriever(user_key, agent_key)?
@@ -198,7 +197,7 @@ or generative call.
 Register the optional tables in the application's reviewed migration:
 
 ```rust,ignore
-use pravah_memory::postgres::{
+use evimora::postgres::{
     MemoryRecallSchemaExt, MemorySchemaExt,
 };
 
@@ -213,7 +212,7 @@ retrieval:
 
 ```rust,ignore
 use chrono::Duration;
-use pravah_memory::postgres::RecallStore;
+use evimora::postgres::RecallStore;
 
 let recall_store = RecallStore::builder(pool.clone())
     .retention(Duration::days(90))
@@ -228,7 +227,7 @@ Applications decide what really happened. Assembly itself does not report
 acceptance or use:
 
 ```rust,ignore
-use pravah_memory::RecallBatch;
+use evimora::RecallBatch;
 
 let recorder = recall_store.recorder(user_key, agent_key)?;
 let accepted = RecallBatch::accepted(
@@ -283,7 +282,7 @@ ingestor.delete("document:17:chunk:4:v2").await?;
 ```
 
 Staleness is one-way and immediately propagates to direct claims. Deletion is
-always explicit. Pravah does not accept preformed memories, parse chat messages,
+always explicit. Evimora does not accept preformed memories, parse chat messages,
 or split oversized documents; construct separately keyed evidence in the
 application.
 
@@ -302,7 +301,7 @@ See `examples/postgres.rs` for a complete provider and manager wiring
 example:
 
 ```text
-cargo run -p pravah-memory --example postgres --features postgres
+cargo run -p evimora --example postgres --features postgres
 ```
 
 Add `recall-postgres` to the feature list to run the detached recall-outcome

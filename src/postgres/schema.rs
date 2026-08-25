@@ -52,7 +52,7 @@ impl MemoryProfile {
     }
 }
 
-/// Adds Pravah's fixed app-wide memory table family to a Mool schema builder.
+/// Adds Evimora's fixed app-wide memory table family to a Mool schema builder.
 pub trait MemorySchemaExt {
     /// Registers all tables, constraints, indexes, extension, and profile data.
     fn with_memory(self, profile: MemoryProfile) -> Self;
@@ -71,32 +71,32 @@ impl MemorySchemaExt for db::SchemaBuilder {
             .model::<MemoryScopeRow>()
             .model::<MemoryProfileRow>()
             .managed_rows::<MemoryProfileRow>([profile_row(profile)])
-            .extend_table("pravah_evidence", evidence_schema)
-            .extend_table("pravah_memories", move |table| {
+            .extend_table("evimora_evidence", evidence_schema)
+            .extend_table("evimora_memories", move |table| {
                 memory_schema(table, dimensions, &text_config)
             })
-            .extend_table("pravah_entities", entity_schema)
-            .extend_table("pravah_memory_entities", memory_entity_schema)
-            .extend_table("pravah_memory_relations", memory_relation_schema)
-            .extend_table("pravah_memory_scopes", |table| {
+            .extend_table("evimora_entities", entity_schema)
+            .extend_table("evimora_memory_entities", memory_entity_schema)
+            .extend_table("evimora_relations", memory_relation_schema)
+            .extend_table("evimora_scopes", |table| {
                 table
                     .check(
-                        "pravah_memory_scopes_revision_check",
+                        "evimora_scopes_revision_check",
                         "scope_revision >= 0 AND projection_revision >= 0 AND projection_revision <= scope_revision",
                     )
                     .check(
-                        "pravah_memory_scopes_lease_pair_check",
+                        "evimora_scopes_lease_pair_check",
                         "(reconciliation_token IS NULL) = (reconciliation_lease_until IS NULL)",
                     )
                     .index(index(
-                        "pravah_memory_scopes_reconciliation_idx",
+                        "evimora_scopes_reconciliation_idx",
                         &["reconciliation_lease_until"],
                     ))
             })
-            .opaque("CREATE INDEX pravah_memories_current_text_idx ON pravah_memories USING GIN (search_vector) WHERE stale = FALSE AND current_for_retrieval = TRUE")
-            .opaque(format!("CREATE INDEX pravah_memories_current_embedding_idx ON pravah_memories USING HNSW ((embedding::vector({dimensions})) vector_cosine_ops) WHERE stale = FALSE AND current_for_retrieval = TRUE"))
-            .opaque(format!("CREATE INDEX pravah_memories_archive_embedding_idx ON pravah_memories USING HNSW ((embedding::vector({dimensions})) vector_cosine_ops) WHERE stale = FALSE"))
-            .opaque("CREATE INDEX pravah_entities_aliases_idx ON pravah_entities USING GIN (aliases)")
+            .opaque("CREATE INDEX evimora_memories_current_text_idx ON evimora_memories USING GIN (search_vector) WHERE stale = FALSE AND current_for_retrieval = TRUE")
+            .opaque(format!("CREATE INDEX evimora_memories_current_embedding_idx ON evimora_memories USING HNSW ((embedding::vector({dimensions})) vector_cosine_ops) WHERE stale = FALSE AND current_for_retrieval = TRUE"))
+            .opaque(format!("CREATE INDEX evimora_memories_archive_embedding_idx ON evimora_memories USING HNSW ((embedding::vector({dimensions})) vector_cosine_ops) WHERE stale = FALSE"))
+            .opaque("CREATE INDEX evimora_entities_aliases_idx ON evimora_entities USING GIN (aliases)")
     }
 }
 
@@ -119,31 +119,31 @@ fn profile_row(profile: MemoryProfile) -> MemoryProfileRow {
 fn evidence_schema(table: db::schema::TableBuilder) -> db::schema::TableBuilder {
     table
         .index(unique_index(
-            "pravah_evidence_scope_key_key",
+            "evimora_evidence_scope_key_key",
             &["user_key", "agent_key", "evidence_key"],
         ))
         .index(unique_index(
-            "pravah_evidence_scope_id_key",
+            "evimora_evidence_scope_id_key",
             &["user_key", "agent_key", "id"],
         ))
         .index(index(
-            "pravah_evidence_processing_idx",
+            "evimora_evidence_processing_idx",
             &["processing_state", "processing_lease_until", "created_at"],
         ))
         .index(index(
-            "pravah_evidence_scope_hash_idx",
+            "evimora_evidence_scope_hash_idx",
             &["user_key", "agent_key", "content_hash"],
         ))
         .check(
-            "pravah_evidence_processing_lease_pair_check",
+            "evimora_evidence_processing_lease_pair_check",
             "(processing_token IS NULL) = (processing_lease_until IS NULL)",
         )
         .check(
-            "pravah_evidence_processing_attempts_check",
+            "evimora_evidence_processing_attempts_check",
             "processing_attempts >= 0",
         )
         .check(
-            "pravah_evidence_terminal_lease_check",
+            "evimora_evidence_terminal_lease_check",
             "(processing_state NOT IN ('ready') AND stale = FALSE) OR processing_token IS NULL",
         )
 }
@@ -162,33 +162,33 @@ fn memory_schema(
                 .generated_storage(db::schema::GeneratedStorage::Stored)
         })
         .index(unique_index(
-            "pravah_memories_evidence_position_key",
+            "evimora_memories_evidence_position_key",
             &["evidence_id", "position"],
         ))
         .index(unique_index(
-            "pravah_memories_scope_id_key",
+            "evimora_memories_scope_id_key",
             &["user_key", "agent_key", "id"],
         ))
         .foreign_key_columns_with(
             &["user_key", "agent_key", "evidence_id"],
-            "pravah_evidence",
+            "evimora_evidence",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .check(
-            "pravah_memories_embedding_dimensions_check",
+            "evimora_memories_embedding_dimensions_check",
             format!("vector_dims(embedding) = {dimensions}"),
         )
         .index(index(
-            "pravah_memories_scope_hash_idx",
+            "evimora_memories_scope_hash_idx",
             &["user_key", "agent_key", "content_hash"],
         ))
         .index(index(
-            "pravah_memories_temporal_idx",
+            "evimora_memories_temporal_idx",
             &["user_key", "agent_key", "valid_from", "valid_until"],
         ))
         .index(index(
-            "pravah_memories_event_idx",
+            "evimora_memories_event_idx",
             &["user_key", "agent_key", "event_at"],
         ))
 }
@@ -196,11 +196,11 @@ fn memory_schema(
 fn entity_schema(table: db::schema::TableBuilder) -> db::schema::TableBuilder {
     table
         .index(unique_index(
-            "pravah_entities_scope_key_key",
+            "evimora_entities_scope_key_key",
             &["user_key", "agent_key", "entity_key"],
         ))
         .index(unique_index(
-            "pravah_entities_scope_id_key",
+            "evimora_entities_scope_id_key",
             &["user_key", "agent_key", "id"],
         ))
 }
@@ -209,18 +209,18 @@ fn memory_entity_schema(table: db::schema::TableBuilder) -> db::schema::TableBui
     table
         .foreign_key_columns_with(
             &["user_key", "agent_key", "memory_id"],
-            "pravah_memories",
+            "evimora_memories",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .foreign_key_columns_with(
             &["user_key", "agent_key", "entity_id"],
-            "pravah_entities",
+            "evimora_entities",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .index(index(
-            "pravah_memory_entities_reverse_idx",
+            "evimora_memory_entities_reverse_idx",
             &["entity_id", "memory_id"],
         ))
 }
@@ -229,42 +229,39 @@ fn memory_relation_schema(table: db::schema::TableBuilder) -> db::schema::TableB
     table
         .foreign_key_columns_with(
             &["user_key", "agent_key", "from_memory_id"],
-            "pravah_memories",
+            "evimora_memories",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .foreign_key_columns_with(
             &["user_key", "agent_key", "origin_evidence_id"],
-            "pravah_evidence",
+            "evimora_evidence",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .foreign_key_columns_with(
             &["user_key", "agent_key", "to_memory_id"],
-            "pravah_memories",
+            "evimora_memories",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .check(
-            "pravah_memory_relations_no_self_check",
+            "evimora_relations_no_self_check",
             "from_memory_id <> to_memory_id",
         )
         .check(
-            "pravah_memory_relations_symmetric_order_check",
+            "evimora_relations_symmetric_order_check",
             "kind = 'supersedes' OR from_memory_id < to_memory_id",
         )
         .index(index(
-            "pravah_memory_relations_to_idx",
+            "evimora_relations_to_idx",
             &["to_memory_id", "kind", "from_memory_id"],
         ))
         .index(index(
-            "pravah_memory_relations_origin_idx",
+            "evimora_relations_origin_idx",
             &["origin_evidence_id"],
         ))
-        .index(index(
-            "pravah_memory_relations_effective_idx",
-            &["effective_at"],
-        ))
+        .index(index("evimora_relations_effective_idx", &["effective_at"]))
 }
 
 fn index(name: &str, columns: &[&str]) -> db::schema::Index {
@@ -293,8 +290,8 @@ mod tests {
         let schema = db::schema().with_memory(profile).build().unwrap();
 
         assert_eq!(schema.tables.len(), 7);
-        assert!(schema.tables.contains_key("pravah_evidence"));
-        assert!(schema.tables.contains_key("pravah_memory_relations"));
+        assert!(schema.tables.contains_key("evimora_evidence"));
+        assert!(schema.tables.contains_key("evimora_relations"));
         assert!(schema.extensions.contains_key("vector"));
     }
 
@@ -310,7 +307,7 @@ mod tests {
             "reconcile-v1",
         );
         let schema = db::schema().with_memory(profile).build().unwrap();
-        let memories = &schema.tables["pravah_memories"];
+        let memories = &schema.tables["evimora_memories"];
 
         assert!(
             memories
@@ -319,7 +316,7 @@ mod tests {
                 .any(|column| column.name == "search_vector")
         );
         assert!(memories.indexes.iter().any(|index| index.name
-            == "pravah_memories_current_embedding_idx"
+            == "evimora_memories_current_embedding_idx"
             && index.is_opaque()));
     }
 
@@ -354,7 +351,7 @@ mod tests {
         let sql = planner.sql_migrate(&[migration]).unwrap().join("\n");
 
         assert!(sql.contains("CREATE EXTENSION"));
-        assert!(sql.contains("pravah_memories_current_embedding_idx"));
+        assert!(sql.contains("evimora_memories_current_embedding_idx"));
         assert!(sql.contains("ON DELETE CASCADE"));
         assert!(sql.contains("GENERATED ALWAYS AS"));
     }

@@ -97,14 +97,14 @@ async fn relation_test_pool() -> (sqlx::PgPool, String) {
 async fn create_relation_tables(pool: &sqlx::PgPool) {
     execute_sql(
         pool,
-        "CREATE TABLE pravah_memories (\
+        "CREATE TABLE evimora_memories (\
          id UUID PRIMARY KEY, user_key TEXT NOT NULL, agent_key TEXT NOT NULL, \
          stale BOOLEAN NOT NULL)",
     )
     .await;
     execute_sql(
         pool,
-        "CREATE TABLE pravah_memory_relations (\
+        "CREATE TABLE evimora_relations (\
          from_memory_id UUID NOT NULL, to_memory_id UUID NOT NULL, \
          user_key TEXT NOT NULL, agent_key TEXT NOT NULL, origin_evidence_id UUID NOT NULL, \
          kind TEXT NOT NULL, effective_at TIMESTAMPTZ, reconciler_revision TEXT NOT NULL, \
@@ -113,7 +113,7 @@ async fn create_relation_tables(pool: &sqlx::PgPool) {
     .await;
     execute_sql(
         pool,
-        "CREATE INDEX relation_work_to_idx ON pravah_memory_relations \
+        "CREATE INDEX relation_work_to_idx ON evimora_relations \
          (to_memory_id, kind, from_memory_id)",
     )
     .await;
@@ -122,7 +122,7 @@ async fn create_relation_tables(pool: &sqlx::PgPool) {
 /// Seeds a long chain with the farthest relations first in physical order.
 async fn seed_reverse_chain(pool: &sqlx::PgPool, edge_count: i32) {
     sqlx::query(
-        "INSERT INTO pravah_memories (id, user_key, agent_key, stale) \
+        "INSERT INTO evimora_memories (id, user_key, agent_key, stale) \
          SELECT ('00000000-0000-0000-0000-' || lpad(node::TEXT, 12, '0'))::UUID, \
                 $2, $3, FALSE \
          FROM generate_series(1, $1 + 1) AS node",
@@ -134,7 +134,7 @@ async fn seed_reverse_chain(pool: &sqlx::PgPool, edge_count: i32) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO pravah_memory_relations \
+        "INSERT INTO evimora_relations \
          (from_memory_id, to_memory_id, user_key, agent_key, origin_evidence_id, \
           kind, effective_at, reconciler_revision, created_at) \
          SELECT ('00000000-0000-0000-0000-' || lpad(edge::TEXT, 12, '0'))::UUID, \

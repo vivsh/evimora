@@ -456,7 +456,7 @@ impl EvidenceIngestor {
             .repository
             .persist_memories(&evidence, processing_token, &prepared, required)
             .await?;
-        tracing::info!(target: "pravah_memory", operation = "evidence_process",
+        tracing::info!(target: "evimora", operation = "evidence_process",
             evidence_id = %evidence.id, claim_count = prepared.len(),
             latency_ms = started.elapsed().as_millis(), "evidence claims became searchable");
         let mut ready = evidence;
@@ -481,7 +481,7 @@ impl EvidenceIngestor {
             .repository
             .mark_failed(evidence_id, processing_token, error.safe_code())
             .await;
-        tracing::warn!(target: "pravah_memory", operation = "evidence_process",
+        tracing::warn!(target: "evimora", operation = "evidence_process",
             evidence_id = %evidence_id, error_code = error.safe_code(),
             latency_ms = started.elapsed().as_millis(), "evidence processing failed");
         Err(error)
@@ -608,7 +608,7 @@ impl MemoryRetriever {
         let results = self
             .rerank_if_requested(&request, results, final_limit)
             .await?;
-        tracing::info!(target: "pravah_memory", operation = "search",
+        tracing::info!(target: "evimora", operation = "search",
             result_count = results.len(), candidate_limit = request.candidate_limit,
             latency_ms = started.elapsed().as_millis(), "memory search completed");
         Ok(results)
@@ -700,7 +700,7 @@ impl MemoryRetriever {
         match extract_fallback(self.manager.inner.entity_extractor.as_deref(), &inputs).await {
             Ok(entities) => entities,
             Err(error) => {
-                tracing::warn!(target: "pravah_memory", operation = "query_entity_extraction",
+                tracing::warn!(target: "evimora", operation = "query_entity_extraction",
                     error_code = error.code, "optional query entity channel was skipped");
                 Vec::new()
             }
@@ -749,7 +749,7 @@ impl MemoryReconciliation {
             return Ok(0);
         };
         let completed = self.run_leased_batch(token, batch_limit).await?;
-        tracing::info!(target: "pravah_memory", operation = "reconcile_pending",
+        tracing::info!(target: "evimora", operation = "reconcile_pending",
             evidence_count = completed, latency_ms = started.elapsed().as_millis(),
             "pending memory reconciliation completed");
         Ok(completed)

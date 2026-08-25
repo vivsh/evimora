@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::vector::PgVector;
 
 #[derive(Debug, Clone, db::Model)]
-#[table(name = "pravah_evidence")]
+#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceRow {
     #[column(primary_key)]
     pub id: Uuid,
@@ -33,7 +33,7 @@ pub(crate) struct EvidenceRow {
 }
 
 #[derive(Debug, Clone, db::Model)]
-#[table(name = "pravah_memories")]
+#[table(name = "evimora_memories")]
 pub(crate) struct MemoryRow {
     #[column(primary_key)]
     pub id: Uuid,
@@ -59,7 +59,7 @@ pub(crate) struct MemoryRow {
 }
 
 #[derive(Debug, Clone, db::Model)]
-#[table(name = "pravah_entities")]
+#[table(name = "evimora_entities")]
 pub(crate) struct EntityRow {
     #[column(primary_key)]
     pub id: Uuid,
@@ -75,8 +75,11 @@ pub(crate) struct EntityRow {
 
 #[derive(Debug, Clone, db::Model)]
 #[table(
-    name = "pravah_memory_entities",
-    primary_key(name = "pravah_memory_entities_pkey", columns = ["memory_id", "entity_id"])
+    name = "evimora_memory_entities",
+    primary_key(
+        name = "evimora_memory_entities_pkey",
+        columns = ["memory_id", "entity_id"]
+    )
 )]
 pub(crate) struct MemoryEntityRow {
     pub memory_id: Uuid,
@@ -87,9 +90,9 @@ pub(crate) struct MemoryEntityRow {
 
 #[derive(Debug, Clone, db::Model)]
 #[table(
-    name = "pravah_memory_relations",
+    name = "evimora_relations",
     primary_key(
-        name = "pravah_memory_relations_pkey",
+        name = "evimora_relations_pkey",
         columns = ["from_memory_id", "to_memory_id"]
     )
 )]
@@ -107,8 +110,8 @@ pub(crate) struct MemoryRelationRow {
 
 #[derive(Debug, Clone, db::Model)]
 #[table(
-    name = "pravah_memory_scopes",
-    primary_key(name = "pravah_memory_scopes_pkey", columns = ["user_key", "agent_key"])
+    name = "evimora_scopes",
+    primary_key(name = "evimora_scopes_pkey", columns = ["user_key", "agent_key"])
 )]
 pub(crate) struct MemoryScopeRow {
     pub user_key: String,
@@ -122,7 +125,7 @@ pub(crate) struct MemoryScopeRow {
 }
 
 #[derive(Debug, Clone, db::Model, db::ManagedRecord)]
-#[table(name = "pravah_memory_profile")]
+#[table(name = "evimora_profile")]
 pub(crate) struct MemoryProfileRow {
     #[column(primary_key)]
     pub id: i16,
@@ -139,7 +142,7 @@ pub(crate) struct MemoryProfileRow {
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_evidence")]
+#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceProcessingPatch {
     pub processing_state: String,
     pub processing_token: Option<Uuid>,
@@ -149,7 +152,7 @@ pub(crate) struct EvidenceProcessingPatch {
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_evidence")]
+#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceFailurePatch {
     pub processing_state: String,
     pub processing_token: Option<Uuid>,
@@ -158,7 +161,7 @@ pub(crate) struct EvidenceFailurePatch {
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_evidence")]
+#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceReadyPatch {
     pub processed_at: Option<DateTime<Utc>>,
     pub processing_state: String,
@@ -170,7 +173,7 @@ pub(crate) struct EvidenceReadyPatch {
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_evidence")]
+#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceStalePatch {
     pub stale: bool,
     pub processing_token: Option<Uuid>,
@@ -178,21 +181,21 @@ pub(crate) struct EvidenceStalePatch {
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_evidence")]
+#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceReconciliationPatch {
     pub reconciliation_state: String,
     pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_memories")]
+#[table(name = "evimora_memories")]
 pub(crate) struct MemoryStalePatch {
     pub stale: bool,
     pub current_for_retrieval: bool,
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_memory_scopes")]
+#[table(name = "evimora_scopes")]
 pub(crate) struct ScopeRevisionPatch {
     pub scope_revision: i64,
     pub projection_pending: bool,
@@ -200,14 +203,14 @@ pub(crate) struct ScopeRevisionPatch {
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_memory_scopes")]
+#[table(name = "evimora_scopes")]
 pub(crate) struct ScopeLeasePatch {
     pub reconciliation_token: Option<Uuid>,
     pub reconciliation_lease_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, db::Record)]
-#[table(name = "pravah_memory_scopes")]
+#[table(name = "evimora_scopes")]
 pub(crate) struct ScopeProjectionPatch {
     pub projection_revision: i64,
     pub projection_pending: bool,

@@ -1,11 +1,11 @@
 use std::{env, str::FromStr, time::Instant};
 
 use chrono::Utc;
-use pravah_memory::postgres::{
+use evimora::postgres::{
     MemoryProfile, MemoryRecallSchemaExt, MemorySchemaExt, RecallRecorder, RecallStore,
     RecallStoreError,
 };
-use pravah_memory::{MemoryId, RecallBatch, RecallCandidate, RecallError, RecallReceipt};
+use evimora::{MemoryId, RecallBatch, RecallCandidate, RecallError, RecallReceipt};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use thiserror::Error;
 use uuid::Uuid;
@@ -165,7 +165,7 @@ fn recall_batches(memory_id: MemoryId, count: usize) -> Result<Vec<RecallBatch>,
 }
 
 async fn reset_recall_tables(pool: &sqlx::PgPool) -> Result<(), BenchmarkError> {
-    sqlx::query("TRUNCATE TABLE pravah_memory_recall_events, pravah_memory_recall_stats")
+    sqlx::query("TRUNCATE TABLE evimora_recall_events, evimora_recall_stats")
         .execute(pool)
         .await?;
     Ok(())
@@ -256,15 +256,15 @@ impl EventStorage {
 
 /// Vacuums the retained fixture before reading PostgreSQL relation sizes.
 async fn measure_event_storage(pool: &sqlx::PgPool) -> Result<EventStorage, BenchmarkError> {
-    sqlx::query("VACUUM (ANALYZE) pravah_memory_recall_events")
+    sqlx::query("VACUUM (ANALYZE) evimora_recall_events")
         .execute(pool)
         .await?;
     let storage = sqlx::query_as::<_, EventStorage>(
         "SELECT COUNT(*)::bigint AS event_count, \
-         pg_table_size('pravah_memory_recall_events'::regclass)::bigint AS table_bytes, \
-         pg_indexes_size('pravah_memory_recall_events'::regclass)::bigint AS index_bytes, \
-         pg_total_relation_size('pravah_memory_recall_events'::regclass)::bigint AS total_bytes \
-         FROM pravah_memory_recall_events",
+         pg_table_size('evimora_recall_events'::regclass)::bigint AS table_bytes, \
+         pg_indexes_size('evimora_recall_events'::regclass)::bigint AS index_bytes, \
+         pg_total_relation_size('evimora_recall_events'::regclass)::bigint AS total_bytes \
+         FROM evimora_recall_events",
     )
     .fetch_one(pool)
     .await?;
@@ -405,7 +405,7 @@ async fn seed_memory(pool: &sqlx::PgPool) -> Result<MemoryId, BenchmarkError> {
     let now = Utc::now();
     seed_evidence(pool, evidence_id, now).await?;
     sqlx::query(
-        "INSERT INTO pravah_memories (id, user_key, agent_key, evidence_id, position, text, \
+        "INSERT INTO evimora_memories (id, user_key, agent_key, evidence_id, position, text, \
          content_hash, kind, valid_from, valid_until, event_at, temporal_precision, \
          temporal_state, embedding, metadata, created_at, stale, current_for_retrieval) \
          VALUES ($1, $2, $3, $4, 0, $5, $6, 'fact', NULL, NULL, NULL, 'unknown', \
@@ -432,7 +432,7 @@ async fn seed_evidence(
     now: chrono::DateTime<Utc>,
 ) -> Result<(), BenchmarkError> {
     sqlx::query(
-        "INSERT INTO pravah_evidence (id, user_key, agent_key, evidence_key, content, \
+        "INSERT INTO evimora_evidence (id, user_key, agent_key, evidence_key, content, \
          content_hash, metadata, observed_at, created_at, processed_at, processing_state, \
          processing_token, processing_lease_until, processing_attempts, published_revision, \
          reconciliation_state, extractor_revision, reconciler_revision, error_code, stale) \

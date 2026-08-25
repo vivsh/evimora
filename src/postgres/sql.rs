@@ -1,7 +1,7 @@
 pub(crate) const RECONCILIATION_CANDIDATES: &str = r#"
 WITH incoming AS (
     SELECT memory.*
-    FROM pravah_memories memory
+    FROM evimora_memories memory
     WHERE memory.id = ANY(:claim_ids)
       AND memory.user_key = :user_key
       AND memory.agent_key = :agent_key
@@ -12,13 +12,13 @@ WITH incoming AS (
     CROSS JOIN LATERAL (
         SELECT existing.id,
                ROW_NUMBER() OVER (ORDER BY existing.id)::double precision AS rank
-        FROM pravah_memories existing
+        FROM evimora_memories existing
         WHERE existing.user_key = :user_key
           AND existing.agent_key = :agent_key
           AND existing.evidence_id <> :evidence_id
           AND NOT existing.stale
           AND (existing.current_for_retrieval OR EXISTS (
-              SELECT 1 FROM pravah_memory_scopes scope
+              SELECT 1 FROM evimora_scopes scope
               WHERE scope.user_key = :user_key AND scope.agent_key = :agent_key
                 AND scope.projection_pending
           ))
@@ -34,17 +34,17 @@ WITH incoming AS (
                ROW_NUMBER() OVER (
                    ORDER BY COUNT(*) DESC, existing_link.memory_id
                )::double precision AS rank
-        FROM pravah_memory_entities incoming_link
-        JOIN pravah_memory_entities existing_link
+        FROM evimora_memory_entities incoming_link
+        JOIN evimora_memory_entities existing_link
           ON existing_link.entity_id = incoming_link.entity_id
-        JOIN pravah_memories existing ON existing.id = existing_link.memory_id
+        JOIN evimora_memories existing ON existing.id = existing_link.memory_id
         WHERE incoming_link.memory_id = incoming.id
           AND existing.user_key = :user_key
           AND existing.agent_key = :agent_key
           AND existing.evidence_id <> :evidence_id
           AND NOT existing.stale
           AND (existing.current_for_retrieval OR EXISTS (
-              SELECT 1 FROM pravah_memory_scopes scope
+              SELECT 1 FROM evimora_scopes scope
               WHERE scope.user_key = :user_key AND scope.agent_key = :agent_key
                 AND scope.projection_pending
           ))
@@ -60,7 +60,7 @@ WITH incoming AS (
                ROW_NUMBER() OVER (
                    ORDER BY ts_rank_cd(existing.search_vector, query) DESC, existing.id
                )::double precision AS rank
-        FROM pravah_memories existing,
+        FROM evimora_memories existing,
              plainto_tsquery(CAST(:text_search_configuration AS regconfig), incoming.text) query
         WHERE existing.search_vector @@ query
           AND existing.user_key = :user_key
@@ -68,7 +68,7 @@ WITH incoming AS (
           AND existing.evidence_id <> :evidence_id
           AND NOT existing.stale
           AND (existing.current_for_retrieval OR EXISTS (
-              SELECT 1 FROM pravah_memory_scopes scope
+              SELECT 1 FROM evimora_scopes scope
               WHERE scope.user_key = :user_key AND scope.agent_key = :agent_key
                 AND scope.projection_pending
           ))
@@ -83,13 +83,13 @@ WITH incoming AS (
                ROW_NUMBER() OVER (
                    ORDER BY existing.embedding <=> incoming.embedding, existing.id
                )::double precision AS rank
-        FROM pravah_memories existing
+        FROM evimora_memories existing
         WHERE existing.user_key = :user_key
           AND existing.agent_key = :agent_key
           AND existing.evidence_id <> :evidence_id
           AND NOT existing.stale
           AND (existing.current_for_retrieval OR EXISTS (
-              SELECT 1 FROM pravah_memory_scopes scope
+              SELECT 1 FROM evimora_scopes scope
               WHERE scope.user_key = :user_key AND scope.agent_key = :agent_key
                 AND scope.projection_pending
           ))
@@ -105,13 +105,13 @@ WITH incoming AS (
                ROW_NUMBER() OVER (
                    ORDER BY existing.created_at DESC, existing.id
                )::double precision AS rank
-        FROM pravah_memories existing
+        FROM evimora_memories existing
         WHERE existing.user_key = :user_key
           AND existing.agent_key = :agent_key
           AND existing.evidence_id <> :evidence_id
           AND NOT existing.stale
           AND (existing.current_for_retrieval OR EXISTS (
-              SELECT 1 FROM pravah_memory_scopes scope
+              SELECT 1 FROM evimora_scopes scope
               WHERE scope.user_key = :user_key AND scope.agent_key = :agent_key
                 AND scope.projection_pending
           ))

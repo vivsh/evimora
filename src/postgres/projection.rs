@@ -40,7 +40,7 @@ pub(super) async fn relation_neighbourhood(
         "WITH RECURSIVE neighbourhood(id) AS (\
          SELECT UNNEST(:seed_ids) UNION SELECT CASE WHEN relation.from_memory_id = neighbourhood.id \
          THEN relation.to_memory_id ELSE relation.from_memory_id END \
-         FROM pravah_memory_relations relation JOIN neighbourhood \
+         FROM evimora_relations relation JOIN neighbourhood \
          ON relation.from_memory_id = neighbourhood.id OR relation.to_memory_id = neighbourhood.id \
          WHERE relation.user_key = :user_key AND relation.agent_key = :agent_key) \
          SELECT id FROM neighbourhood LIMIT :limit",
@@ -73,23 +73,23 @@ pub(super) async fn recompute_projection_ids(
 }
 
 const PROJECTION_UPDATES: [&str; 3] = [
-    "UPDATE pravah_memories SET current_for_retrieval = NOT stale \
+    "UPDATE evimora_memories SET current_for_retrieval = NOT stale \
      WHERE id = ANY(:memory_ids)",
-    "UPDATE pravah_memories AS older SET current_for_retrieval = FALSE \
-     FROM pravah_memory_relations AS relation, pravah_memories AS newer \
+    "UPDATE evimora_memories AS older SET current_for_retrieval = FALSE \
+     FROM evimora_relations AS relation, evimora_memories AS newer \
      WHERE relation.kind = 'supersedes' AND relation.to_memory_id = older.id \
        AND relation.from_memory_id = newer.id AND newer.stale = FALSE \
        AND (relation.effective_at IS NULL OR relation.effective_at <= now()) \
        AND older.id = ANY(:memory_ids)",
     "WITH RECURSIVE active_edges(left_id, right_id) AS ( \
          SELECT relation.from_memory_id, relation.to_memory_id \
-         FROM pravah_memory_relations relation \
-         JOIN pravah_memories left_memory ON left_memory.id = relation.from_memory_id \
-         JOIN pravah_memories right_memory ON right_memory.id = relation.to_memory_id \
+         FROM evimora_relations relation \
+         JOIN evimora_memories left_memory ON left_memory.id = relation.from_memory_id \
+         JOIN evimora_memories right_memory ON right_memory.id = relation.to_memory_id \
          WHERE relation.kind = 'corroborates' AND NOT left_memory.stale AND NOT right_memory.stale \
            AND relation.from_memory_id = ANY(:memory_ids) AND relation.to_memory_id = ANY(:memory_ids) \
      ), reachable(root_id, memory_id) AS ( \
-         SELECT memory.id, memory.id FROM pravah_memories memory \
+         SELECT memory.id, memory.id FROM evimora_memories memory \
          WHERE memory.id = ANY(:memory_ids) AND NOT memory.stale \
          UNION \
          SELECT reachable.root_id, CASE WHEN edge.left_id = reachable.memory_id \
@@ -100,7 +100,7 @@ const PROJECTION_UPDATES: [&str; 3] = [
          SELECT memory_id, MIN(root_id::text)::uuid AS representative_id \
          FROM reachable GROUP BY memory_id \
      ) \
-     UPDATE pravah_memories AS duplicate SET current_for_retrieval = FALSE \
+     UPDATE evimora_memories AS duplicate SET current_for_retrieval = FALSE \
      FROM representatives \
      WHERE duplicate.id = representatives.memory_id \
        AND duplicate.id <> representatives.representative_id",

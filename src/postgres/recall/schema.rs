@@ -12,16 +12,16 @@ impl MemoryRecallSchemaExt for db::SchemaBuilder {
     fn with_memory_recall(self) -> Self {
         self.model::<RecallEventRow>()
             .model::<RecallStatsRow>()
-            .extend_table("pravah_memory_recall_events", event_schema)
-            .extend_table("pravah_memory_recall_stats", stats_schema)
+            .extend_table("evimora_recall_events", event_schema)
+            .extend_table("evimora_recall_stats", stats_schema)
             .opaque(
-                "CREATE INDEX pravah_memory_recall_events_pending_idx \
-                 ON pravah_memory_recall_events (occurred_at, id) \
+                "CREATE INDEX evimora_recall_events_pending_idx \
+                 ON evimora_recall_events (occurred_at, id) \
                  WHERE aggregated_at IS NULL",
             )
             .opaque(
-                "CREATE INDEX pravah_memory_recall_events_occurred_brin_idx \
-                 ON pravah_memory_recall_events USING BRIN (occurred_at)",
+                "CREATE INDEX evimora_recall_events_occurred_brin_idx \
+                 ON evimora_recall_events USING BRIN (occurred_at)",
             )
     }
 }
@@ -29,45 +29,45 @@ impl MemoryRecallSchemaExt for db::SchemaBuilder {
 fn event_schema(table: db::schema::TableBuilder) -> db::schema::TableBuilder {
     table
         .index(unique_index(
-            "pravah_memory_recall_events_identity_key",
+            "evimora_recall_events_identity_key",
             &["user_key", "agent_key", "recall_id", "memory_id", "kind"],
         ))
         .foreign_key_columns_with(
             &["user_key", "agent_key", "memory_id"],
-            "pravah_memories",
+            "evimora_memories",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .foreign_key_columns_with(
             &["user_key", "agent_key", "correction_evidence_id"],
-            "pravah_evidence",
+            "evimora_evidence",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .index(index(
-            "pravah_memory_recall_events_history_idx",
+            "evimora_recall_events_history_idx",
             &["user_key", "agent_key", "memory_id", "occurred_at"],
         ))
         .check(
-            "pravah_memory_recall_events_kind_check",
+            "evimora_recall_events_kind_check",
             "kind IN ('retrieved', 'accepted', 'used', 'dismissed', 'corrected')",
         )
         .check(
-            "pravah_memory_recall_events_probability_check",
+            "evimora_recall_events_probability_check",
             "sample_probability > 0 AND sample_probability <= 1",
         )
         .check(
-            "pravah_memory_recall_events_rank_check",
+            "evimora_recall_events_rank_check",
             "(kind = 'retrieved' AND rank IS NOT NULL AND rank > 0) OR \
              (kind <> 'retrieved' AND rank IS NULL)",
         )
         .check(
-            "pravah_memory_recall_events_correction_check",
+            "evimora_recall_events_correction_check",
             "(kind = 'corrected' AND correction_evidence_id IS NOT NULL) OR \
              (kind <> 'corrected' AND correction_evidence_id IS NULL)",
         )
         .check(
-            "pravah_memory_recall_events_explicit_probability_check",
+            "evimora_recall_events_explicit_probability_check",
             "kind = 'retrieved' OR sample_probability = 1.0",
         )
 }
@@ -76,22 +76,22 @@ fn stats_schema(table: db::schema::TableBuilder) -> db::schema::TableBuilder {
     table
         .foreign_key_columns_with(
             &["user_key", "agent_key", "memory_id"],
-            "pravah_memories",
+            "evimora_memories",
             &["user_key", "agent_key", "id"],
             |foreign_key| foreign_key.on_delete("CASCADE"),
         )
         .index(index(
-            "pravah_memory_recall_stats_scope_idx",
+            "evimora_recall_stats_scope_idx",
             &["user_key", "agent_key"],
         ))
         .check(
-            "pravah_memory_recall_stats_counts_check",
+            "evimora_recall_stats_counts_check",
             "sampled_retrieved_count >= 0 AND estimated_retrieved_count >= 0 AND \
              accepted_count >= 0 AND used_count >= 0 AND dismissed_count >= 0 AND \
              corrected_count >= 0",
         )
         .check(
-            "pravah_memory_recall_stats_mass_check",
+            "evimora_recall_stats_mass_check",
             "decayed_use_mass >= 0 AND decayed_use_mass <> 'NaN'::double precision AND \
              decayed_use_mass < 'Infinity'::double precision AND \
              estimated_retrieved_count <> 'NaN'::double precision AND \
@@ -113,7 +113,7 @@ mod tests {
     use crate::postgres::{MemoryProfile, MemorySchemaExt};
 
     #[derive(Debug, Clone, db::Model)]
-    #[table(name = "pravah_evidence")]
+    #[table(name = "evimora_evidence")]
     struct EvidenceStub {
         #[column(primary_key)]
         id: uuid::Uuid,
@@ -122,7 +122,7 @@ mod tests {
     }
 
     #[derive(Debug, Clone, db::Model)]
-    #[table(name = "pravah_memories")]
+    #[table(name = "evimora_memories")]
     struct MemoryStub {
         #[column(primary_key)]
         id: uuid::Uuid,
@@ -136,15 +136,15 @@ mod tests {
         let base = db::schema()
             .model::<EvidenceStub>()
             .model::<MemoryStub>()
-            .extend_table("pravah_evidence", |table| {
+            .extend_table("evimora_evidence", |table| {
                 table.index(unique_index(
-                    "pravah_evidence_scope_id_key",
+                    "evimora_evidence_scope_id_key",
                     &["user_key", "agent_key", "id"],
                 ))
             })
-            .extend_table("pravah_memories", |table| {
+            .extend_table("evimora_memories", |table| {
                 table.index(unique_index(
-                    "pravah_memories_scope_id_key",
+                    "evimora_memories_scope_id_key",
                     &["user_key", "agent_key", "id"],
                 ))
             })
@@ -153,15 +153,15 @@ mod tests {
         let extended = db::schema()
             .model::<EvidenceStub>()
             .model::<MemoryStub>()
-            .extend_table("pravah_evidence", |table| {
+            .extend_table("evimora_evidence", |table| {
                 table.index(unique_index(
-                    "pravah_evidence_scope_id_key",
+                    "evimora_evidence_scope_id_key",
                     &["user_key", "agent_key", "id"],
                 ))
             })
-            .extend_table("pravah_memories", |table| {
+            .extend_table("evimora_memories", |table| {
                 table.index(unique_index(
-                    "pravah_memories_scope_id_key",
+                    "evimora_memories_scope_id_key",
                     &["user_key", "agent_key", "id"],
                 ))
             })
@@ -170,8 +170,8 @@ mod tests {
             .expect("valid recall schema");
 
         assert_eq!(extended.tables.len(), base.tables.len() + 2);
-        assert!(extended.tables.contains_key("pravah_memory_recall_events"));
-        assert!(extended.tables.contains_key("pravah_memory_recall_stats"));
+        assert!(extended.tables.contains_key("evimora_recall_events"));
+        assert!(extended.tables.contains_key("evimora_recall_stats"));
     }
 
     /// Verifies the event table owns idempotency, scope, and field-consistency constraints.
@@ -180,28 +180,30 @@ mod tests {
         let schema = db::schema()
             .model::<EvidenceStub>()
             .model::<MemoryStub>()
-            .extend_table("pravah_evidence", |table| {
+            .extend_table("evimora_evidence", |table| {
                 table.index(unique_index(
-                    "pravah_evidence_scope_id_key",
+                    "evimora_evidence_scope_id_key",
                     &["user_key", "agent_key", "id"],
                 ))
             })
-            .extend_table("pravah_memories", |table| {
+            .extend_table("evimora_memories", |table| {
                 table.index(unique_index(
-                    "pravah_memories_scope_id_key",
+                    "evimora_memories_scope_id_key",
                     &["user_key", "agent_key", "id"],
                 ))
             })
             .with_memory_recall()
             .build()
             .expect("valid recall schema");
-        let events = &schema.tables["pravah_memory_recall_events"];
+        let events = &schema.tables["evimora_recall_events"];
 
-        assert!(events.indexes.iter().any(|index| {
-            index.name == "pravah_memory_recall_events_identity_key" && index.unique
-        }));
+        assert!(
+            events.indexes.iter().any(|index| {
+                index.name == "evimora_recall_events_identity_key" && index.unique
+            })
+        );
         assert!(events.constraints.iter().any(|constraint| {
-            constraint.name() == "pravah_memory_recall_events_explicit_probability_check"
+            constraint.name() == "evimora_recall_events_explicit_probability_check"
         }));
     }
 
@@ -221,8 +223,8 @@ mod tests {
 
         assert_eq!(base.tables.len(), 7);
         assert_eq!(extended.tables.len(), 9);
-        assert!(extended.tables.contains_key("pravah_memory_recall_events"));
-        assert!(extended.tables.contains_key("pravah_memory_recall_stats"));
+        assert!(extended.tables.contains_key("evimora_recall_events"));
+        assert!(extended.tables.contains_key("evimora_recall_stats"));
     }
 
     /// Verifies the memory-v2 to recall migration creates only optional telemetry objects.
@@ -248,8 +250,8 @@ mod tests {
             .expect("recall migration SQL")
             .join("\n");
 
-        assert!(sql.contains("pravah_memory_recall_events"));
-        assert!(sql.contains("pravah_memory_recall_stats"));
+        assert!(sql.contains("evimora_recall_events"));
+        assert!(sql.contains("evimora_recall_stats"));
         assert!(!sql.contains("DROP "));
         for table in base_table_names() {
             assert!(!sql.contains(&format!("ALTER TABLE {table}")));
@@ -293,13 +295,13 @@ mod tests {
 
     fn base_table_names() -> [&'static str; 7] {
         [
-            "pravah_evidence",
-            "pravah_memories",
-            "pravah_entities",
-            "pravah_memory_entities",
-            "pravah_memory_relations",
-            "pravah_memory_scopes",
-            "pravah_memory_profile",
+            "evimora_evidence",
+            "evimora_memories",
+            "evimora_entities",
+            "evimora_memory_entities",
+            "evimora_relations",
+            "evimora_scopes",
+            "evimora_profile",
         ]
     }
 }

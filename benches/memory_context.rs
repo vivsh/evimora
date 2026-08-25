@@ -1,8 +1,8 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pravah_memory::context::{ContextAssembler, ContextError, ContextOptions};
-use pravah_memory::{EvidenceId, Memory, MemoryId, MemoryKind, SearchResult, TemporalMetadata};
+use evimora::context::{ContextAssembler, ContextError, ContextOptions};
+use evimora::{EvidenceId, Memory, MemoryId, MemoryKind, SearchResult, TemporalMetadata};
 
 #[cfg(debug_assertions)]
 const ITERATIONS: usize = 100;

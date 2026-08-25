@@ -4,10 +4,10 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use pravah_memory::postgres::{
+use evimora::postgres::{
     MemoryProfile, MemoryRecallSchemaExt, MemorySchemaExt, RecallStore, RecallStoreError,
 };
-use pravah_memory::{
+use evimora::{
     Embedding, EmbeddingProfile, EmbeddingProvider, ExtractedMemory, ExtractionRequest,
     MemoryExtractor, MemoryKind, MemoryManager, MemoryReconciler, ProviderError, RecallBatch,
     RecallId, ReconciliationDecision, ReconciliationGroup, TemporalMetadata,
@@ -321,8 +321,8 @@ async fn schema_v2_to_recall_replay_preserves_memory_and_search() {
 /// Records every supported positive observation twice and checks conflict-ignore idempotency.
 async fn assert_exact_telemetry(
     pool: &sqlx::PgPool,
-    tracked: &pravah_memory::TrackedSearch,
-    correction_evidence_id: pravah_memory::EvidenceId,
+    tracked: &evimora::TrackedSearch,
+    correction_evidence_id: evimora::EvidenceId,
 ) {
     let memory_id = tracked.results[0].memory.id;
     let store = test_recall_store(pool).await;
@@ -349,8 +349,8 @@ async fn assert_exact_telemetry(
 /// Proves an invalid correction rolls back a valid sibling event in the same bulk statement.
 async fn assert_invalid_correction_is_atomic(
     pool: &sqlx::PgPool,
-    tracked: &pravah_memory::TrackedSearch,
-    foreign_evidence_id: pravah_memory::EvidenceId,
+    tracked: &evimora::TrackedSearch,
+    foreign_evidence_id: evimora::EvidenceId,
 ) {
     let memory_id = tracked.results[0].memory.id;
     let accepted = RecallBatch::accepted(&tracked.receipt, [memory_id]).unwrap();
@@ -366,8 +366,8 @@ async fn assert_invalid_correction_is_atomic(
 async fn assert_correction_cascade(
     pool: &sqlx::PgPool,
     manager: &MemoryManager,
-    tracked: &pravah_memory::TrackedSearch,
-    evidence_id: pravah_memory::EvidenceId,
+    tracked: &evimora::TrackedSearch,
+    evidence_id: evimora::EvidenceId,
 ) {
     let memory_id = tracked.results[0].memory.id;
     let corrected = RecallBatch::corrected(&tracked.receipt, [(memory_id, evidence_id)]).unwrap();
@@ -412,10 +412,7 @@ async fn assert_rebuild_and_retention(pool: &sqlx::PgPool, store: &RecallStore, 
 }
 
 /// Confirms tracked search is an additive receipt over unchanged ordered results.
-async fn assert_search_parity(
-    manager: &MemoryManager,
-    query: &str,
-) -> pravah_memory::TrackedSearch {
+async fn assert_search_parity(manager: &MemoryManager, query: &str) -> evimora::TrackedSearch {
     let retriever = manager.retriever(USER, AGENT).unwrap();
     let raw = retriever.search(query).await.unwrap();
     let tracked = retriever.search_tracked(query).await.unwrap();
@@ -585,7 +582,7 @@ async fn read_stats(pool: &sqlx::PgPool, memory_id: Uuid) -> Option<StatsSnapsho
     sqlx::query_as::<_, StatsSnapshot>(
         "SELECT sampled_retrieved_count, estimated_retrieved_count, accepted_count, \
          used_count, dismissed_count, corrected_count, last_used_at, decayed_use_mass \
-         FROM pravah_memory_recall_stats WHERE memory_id = $1",
+         FROM evimora_recall_stats WHERE memory_id = $1",
     )
     .bind(memory_id)
     .fetch_optional(pool)
@@ -594,14 +591,14 @@ async fn read_stats(pool: &sqlx::PgPool, memory_id: Uuid) -> Option<StatsSnapsho
 }
 
 async fn event_count(pool: &sqlx::PgPool) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM pravah_memory_recall_events")
+    sqlx::query_scalar("SELECT COUNT(*) FROM evimora_recall_events")
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
 async fn events_for_recall(pool: &sqlx::PgPool, recall_id: RecallId) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM pravah_memory_recall_events WHERE recall_id = $1")
+    sqlx::query_scalar("SELECT COUNT(*) FROM evimora_recall_events WHERE recall_id = $1")
         .bind(recall_id.as_uuid())
         .fetch_one(pool)
         .await

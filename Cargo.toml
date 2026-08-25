@@ -1,10 +1,10 @@
 [package]
-name = "pravah-memory"
-version = "0.1.2"
+name = "evimora"
+version = "0.1.0"
 edition = "2024"
 description = "Evidence-backed, temporal memory for Rust agents"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/vivsh/pravah"
+repository = "https://github.com/vivsh/evimora"
 readme = "README.md"
 keywords = ["agent", "memory", "llm", "retrieval", "vector"]
 categories = ["database", "science"]

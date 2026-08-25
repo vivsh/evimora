@@ -36,7 +36,7 @@ pub struct ExtractionRequest {
     pub evidence: String,
     /// Time anchoring relative language in the evidence.
     pub observed_at: DateTime<Utc>,
-    /// Maximum claims accepted by Pravah.
+    /// Maximum claims accepted by Evimora.
     pub max_memories: usize,
     /// Target size of one concise claim.
     pub memory_token_target: u32,

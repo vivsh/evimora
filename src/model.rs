@@ -65,7 +65,7 @@ uuid_id!(
     "Internal identity of one canonical scoped entity."
 );
 
-/// One immutable, normalized evidence item owned by Pravah.
+/// One immutable, normalized evidence item owned by Evimora.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     /// Internal UUIDv7 identity.
@@ -78,7 +78,7 @@ pub struct Evidence {
     pub evidence_key: String,
     /// Immutable normalized textual content.
     pub content: String,
-    /// Application metadata that Pravah does not interpret.
+    /// Application metadata that Evimora does not interpret.
     pub metadata: JsonValue,
     /// Time used to resolve relative temporal language.
     pub observed_at: DateTime<Utc>,
@@ -111,7 +111,7 @@ pub struct Memory {
     pub kind: MemoryKind,
     /// Evidence-supported temporal interpretation.
     pub temporal: TemporalMetadata,
-    /// Extractor metadata that Pravah does not interpret.
+    /// Extractor metadata that Evimora does not interpret.
     pub metadata: JsonValue,
     /// Materialized source staleness.
     pub stale: bool,
@@ -132,7 +132,7 @@ pub struct Entity {
     pub canonical_name: String,
     /// Alternate scoped keys or names recognized during entity retrieval.
     pub aliases: Vec<String>,
-    /// Extractor metadata that Pravah does not interpret.
+    /// Extractor metadata that Evimora does not interpret.
     pub metadata: JsonValue,
 }
 

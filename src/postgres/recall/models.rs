@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 /// One durable, text-free recall observation.
 #[derive(Debug, Clone, db::Model)]
-#[table(name = "pravah_memory_recall_events")]
+#[table(name = "evimora_recall_events")]
 pub(crate) struct RecallEventRow {
     #[column(primary_key)]
     pub id: Uuid,
@@ -22,7 +22,7 @@ pub(crate) struct RecallEventRow {
 
 /// Rebuildable rolling recall statistics for one memory claim.
 #[derive(Debug, Clone, db::Model)]
-#[table(name = "pravah_memory_recall_stats")]
+#[table(name = "evimora_recall_stats")]
 pub(crate) struct RecallStatsRow {
     #[column(primary_key)]
     pub memory_id: Uuid,

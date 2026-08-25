@@ -8,8 +8,8 @@ use std::sync::{
 use tokio::sync::Notify;
 
 use async_trait::async_trait;
-use pravah_memory::postgres::{MemoryProfile, MemorySchemaExt};
-use pravah_memory::{
+use evimora::postgres::{MemoryProfile, MemorySchemaExt};
+use evimora::{
     Embedding, EmbeddingProfile, EmbeddingProvider, ExtractedEntity, ExtractedMemory,
     ExtractionRequest, MemoryExtractor, MemoryKind, MemoryLimits, MemoryManager, MemoryReconciler,
     ProcessingState, ProviderError, ReconciliationDecision, ReconciliationGroup,
@@ -427,7 +427,7 @@ async fn temporal_supersession_resolves_current_and_as_of_views() {
 /// Checks transaction time, valid time, and stale-superseder projection behavior.
 async fn assert_temporal_retrieval(
     manager: &MemoryManager,
-    ingestor: &pravah_memory::EvidenceIngestor,
+    ingestor: &evimora::EvidenceIngestor,
     before_ingestion: chrono::DateTime<chrono::Utc>,
 ) {
     let retriever = manager.retriever("user-time", "agent").unwrap();
@@ -557,7 +557,7 @@ async fn recursive_relation_fallback_rejects_partial_component() {
 
     assert!(matches!(
         error,
-        pravah_memory::MemoryManagerError::RelationExpansionLimit
+        evimora::MemoryManagerError::RelationExpansionLimit
     ));
     drop(manager);
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
@@ -610,20 +610,20 @@ async fn current_retrieval_specialized_indexes_are_plannable() {
         .unwrap();
     let vector_plan = explain(
         &pool,
-        "SELECT id FROM pravah_memories WHERE stale = FALSE \
+        "SELECT id FROM evimora_memories WHERE stale = FALSE \
          AND current_for_retrieval = TRUE \
          ORDER BY embedding::vector(3) <=> '[1,0,0]'::vector(3) LIMIT 5",
     )
     .await;
-    assert!(vector_plan.contains("pravah_memories_current_embedding_idx"));
+    assert!(vector_plan.contains("evimora_memories_current_embedding_idx"));
     let text_plan = explain(
         &pool,
-        "SELECT id FROM pravah_memories WHERE stale = FALSE \
+        "SELECT id FROM evimora_memories WHERE stale = FALSE \
          AND current_for_retrieval = TRUE \
          AND search_vector @@ plainto_tsquery('simple', 'tea')",
     )
     .await;
-    assert!(text_plan.contains("pravah_memories_current_text_idx"));
+    assert!(text_plan.contains("evimora_memories_current_text_idx"));
     drop(manager);
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
@@ -637,7 +637,7 @@ async fn test_database() -> (sqlx::PgPool, String) {
         .connect(&database_url)
         .await
         .unwrap();
-    let schema = format!("pravah_memory_test_{}", uuid::Uuid::now_v7().simple());
+    let schema = format!("evimora_test_{}", uuid::Uuid::now_v7().simple());
     execute_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
     execute_sql(
         &admin,
@@ -662,8 +662,8 @@ async fn test_database() -> (sqlx::PgPool, String) {
 /// Seeds a canonical two-edge chain and forces archive-index relation fallback.
 async fn seed_corroboration_chain(pool: &sqlx::PgPool) {
     let rows = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
-        "SELECT memory.id, memory.evidence_id FROM pravah_memories memory \
-         JOIN pravah_evidence evidence ON evidence.id = memory.evidence_id \
+        "SELECT memory.id, memory.evidence_id FROM evimora_memories memory \
+         JOIN evimora_evidence evidence ON evidence.id = memory.evidence_id \
          WHERE memory.user_key = 'user-chain' AND memory.agent_key = 'agent' \
          ORDER BY evidence.evidence_key",
     )
@@ -675,7 +675,7 @@ async fn seed_corroboration_chain(pool: &sqlx::PgPool) {
     insert_corroboration(pool, rows[1], rows[2]).await;
     execute_sql(
         pool,
-        "UPDATE pravah_memory_scopes SET projection_pending = TRUE \
+        "UPDATE evimora_scopes SET projection_pending = TRUE \
          WHERE user_key = 'user-chain' AND agent_key = 'agent'",
     )
     .await;
@@ -693,7 +693,7 @@ async fn insert_corroboration(
         (right.0, left.0)
     };
     sqlx::query(
-        "INSERT INTO pravah_memory_relations \
+        "INSERT INTO evimora_relations \
          (from_memory_id, to_memory_id, user_key, agent_key, origin_evidence_id, \
           kind, effective_at, reconciler_revision, created_at) \
          VALUES ($1, $2, 'user-chain', 'agent', $3, 'corroborates', NULL, 'fixture', now())",
@@ -847,7 +847,7 @@ async fn exercise_pipeline(manager: &MemoryManager, calls: &Arc<AtomicUsize>) {
 /// Verifies search isolation, representative promotion, staleness, and deletion cascades.
 async fn assert_retrieval_and_lifecycle(
     manager: &MemoryManager,
-    ingestor: &pravah_memory::EvidenceIngestor,
+    ingestor: &evimora::EvidenceIngestor,
 ) {
     assert_initial_retrieval(manager).await;
     assert_stale_lifecycle(manager, ingestor).await;
@@ -893,10 +893,7 @@ async fn assert_initial_retrieval(manager: &MemoryManager) {
 }
 
 /// Checks representative promotion, complete staleness exclusion, and cascades.
-async fn assert_stale_lifecycle(
-    manager: &MemoryManager,
-    ingestor: &pravah_memory::EvidenceIngestor,
-) {
+async fn assert_stale_lifecycle(manager: &MemoryManager, ingestor: &evimora::EvidenceIngestor) {
     ingestor.mark_stale("profile:v1").await.unwrap();
     let promoted = manager
         .retriever("user-1", "agent-1")

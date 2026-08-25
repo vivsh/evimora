@@ -187,7 +187,7 @@ fn candidate_filter(request: &SearchRequest, hot_projection: bool) -> String {
 fn lexical_sql(filter: &str) -> String {
     format!(
         "(SELECT 'lexical', memory.id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(memory.search_vector, query) DESC, memory.id)::bigint \
-         FROM pravah_memories memory, plainto_tsquery(CAST(:text_search_configuration AS regconfig), :text) query \
+         FROM evimora_memories memory, plainto_tsquery(CAST(:text_search_configuration AS regconfig), :text) query \
          WHERE {filter} AND memory.search_vector @@ query \
          ORDER BY ts_rank_cd(memory.search_vector, query) DESC, memory.id LIMIT :limit)"
     )
@@ -196,7 +196,7 @@ fn lexical_sql(filter: &str) -> String {
 fn vector_sql(filter: &str, dimensions: i32) -> String {
     format!(
         "(SELECT 'vector', memory.id, ROW_NUMBER() OVER (ORDER BY memory.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions})), memory.id)::bigint \
-         FROM pravah_memories memory WHERE {filter} \
+         FROM evimora_memories memory WHERE {filter} \
          ORDER BY memory.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions})), memory.id LIMIT :limit)"
     )
 }
@@ -204,8 +204,8 @@ fn vector_sql(filter: &str, dimensions: i32) -> String {
 fn entity_sql(filter: &str) -> String {
     format!(
         "(SELECT 'entity', memory.id, ROW_NUMBER() OVER (ORDER BY COUNT(DISTINCT entity.entity_key) DESC, memory.id)::bigint \
-         FROM pravah_memories memory JOIN pravah_memory_entities link ON link.memory_id = memory.id \
-         JOIN pravah_entities entity ON entity.id = link.entity_id \
+         FROM evimora_memories memory JOIN evimora_memory_entities link ON link.memory_id = memory.id \
+         JOIN evimora_entities entity ON entity.id = link.entity_id \
          WHERE {filter} AND (entity.entity_key = ANY(:entity_keys) OR entity.aliases && :entity_keys) \
          GROUP BY memory.id \
          ORDER BY COUNT(DISTINCT entity.entity_key) DESC, memory.id LIMIT :limit)"
@@ -215,7 +215,7 @@ fn entity_sql(filter: &str) -> String {
 fn temporal_sql(filter: &str) -> String {
     format!(
         "(SELECT 'temporal', memory.id, ROW_NUMBER() OVER (ORDER BY ABS(EXTRACT(EPOCH FROM (COALESCE(memory.event_at, memory.valid_from, memory.valid_until) - :reference_time))), memory.id)::bigint \
-         FROM pravah_memories memory WHERE {filter} \
+         FROM evimora_memories memory WHERE {filter} \
          AND COALESCE(memory.event_at, memory.valid_from, memory.valid_until) IS NOT NULL \
          ORDER BY ABS(EXTRACT(EPOCH FROM (COALESCE(memory.event_at, memory.valid_from, memory.valid_until) - :reference_time))), memory.id LIMIT :limit)"
     )
@@ -328,7 +328,7 @@ async fn projection_is_current(
         return Ok(false);
     }
     let rows = db::query(
-        "SELECT projection_pending FROM pravah_memory_scopes \
+        "SELECT projection_pending FROM evimora_scopes \
          WHERE user_key = :user_key AND agent_key = :agent_key",
     )
     .bind("user_key", user_key.to_owned())
@@ -772,12 +772,12 @@ WITH RECURSIVE walk(
            emitted.agent_key, emitted.origin_evidence_id, emitted.kind,
            emitted.effective_at, emitted.reconciler_revision, emitted.created_at
     FROM walk
-    JOIN pravah_memory_relations relation
+    JOIN evimora_relations relation
       ON walk.row_kind = 0
      AND (relation.from_memory_id = walk.memory_id
           OR relation.to_memory_id = walk.memory_id)
-    JOIN pravah_memories left_memory ON left_memory.id = relation.from_memory_id
-    JOIN pravah_memories right_memory ON right_memory.id = relation.to_memory_id
+    JOIN evimora_memories left_memory ON left_memory.id = relation.from_memory_id
+    JOIN evimora_memories right_memory ON right_memory.id = relation.to_memory_id
     CROSS JOIN LATERAL (
         VALUES
             (1::SMALLINT, NULL::UUID, FALSE,
