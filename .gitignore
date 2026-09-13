@@ -3,4 +3,7 @@
 Cargo.lock
 !/evaluations/memory/Cargo.lock
 /.env
+/.fastembed_cache/
 **/.DS_Store
+/evaluations/memory/data/
+/evaluations/memory/results/

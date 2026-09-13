@@ -10,6 +10,8 @@ use super::models::{
 pub struct MemoryProfile {
     /// Memory schema contract revision.
     pub schema_version: i32,
+    /// Authoritative content compatibility identity, independent of operation limits.
+    pub content: crate::ContentProfile,
     /// Provider/model name.
     pub embedding_model: String,
     /// Provider deployment or model revision.
@@ -29,7 +31,13 @@ pub struct MemoryProfile {
 }
 
 impl MemoryProfile {
-    /// Creates the v2 cosine-profile defaults around an embedding provider.
+    /// Selects a Rust content contract; rejects invalid identity or external schema references.
+    pub fn content<C: crate::MemoryContent>(mut self) -> Result<Self, crate::ContentError> {
+        self.content = crate::ContentProfile::of::<C>()?;
+        Ok(self)
+    }
+
+    /// Creates the typed-content v4 cosine-profile defaults around an embedding provider.
     pub fn new(
         embedding_model: impl Into<String>,
         embedding_revision: impl Into<String>,
@@ -39,7 +47,8 @@ impl MemoryProfile {
         reconciler_revision: impl Into<String>,
     ) -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 4,
+            content: crate::ContentProfile::default(),
             embedding_model: embedding_model.into(),
             embedding_revision: embedding_revision.into(),
             embedding_dimensions,
@@ -52,17 +61,19 @@ impl MemoryProfile {
     }
 }
 
-/// Adds Evimora's fixed app-wide memory table family to a Mool schema builder.
-pub trait MemorySchemaExt {
-    /// Registers all tables, constraints, indexes, extension, and profile data.
-    fn with_memory(self, profile: MemoryProfile) -> Self;
-}
-
-impl MemorySchemaExt for db::SchemaBuilder {
-    fn with_memory(self, profile: MemoryProfile) -> Self {
+/// Creates Evimora's reusable contribution to an application-owned Mool schema.
+///
+/// The contribution declares the pgvector extension, fixed table family,
+/// constraints, managed profile row, and reviewed specialized indexes. Apply it
+/// with [`mool::SchemaBuilder::extend`].
+pub fn memory_schema(
+    profile: MemoryProfile,
+) -> impl FnOnce(db::SchemaBuilder) -> db::SchemaBuilder {
+    move |schema| {
         let dimensions = profile.embedding_dimensions;
         let text_config = profile.text_search_configuration.clone();
-        self.extension("vector")
+        schema
+            .extension("vector")
             .model::<EvidenceRow>()
             .model::<MemoryRow>()
             .model::<EntityRow>()
@@ -73,7 +84,7 @@ impl MemorySchemaExt for db::SchemaBuilder {
             .managed_rows::<MemoryProfileRow>([profile_row(profile)])
             .extend_table("evimora_evidence", evidence_schema)
             .extend_table("evimora_memories", move |table| {
-                memory_schema(table, dimensions, &text_config)
+                memory_table_schema(table, dimensions, &text_config)
             })
             .extend_table("evimora_entities", entity_schema)
             .extend_table("evimora_memory_entities", memory_entity_schema)
@@ -84,14 +95,6 @@ impl MemorySchemaExt for db::SchemaBuilder {
                         "evimora_scopes_revision_check",
                         "scope_revision >= 0 AND projection_revision >= 0 AND projection_revision <= scope_revision",
                     )
-                    .check(
-                        "evimora_scopes_lease_pair_check",
-                        "(reconciliation_token IS NULL) = (reconciliation_lease_until IS NULL)",
-                    )
-                    .index(index(
-                        "evimora_scopes_reconciliation_idx",
-                        &["reconciliation_lease_until"],
-                    ))
             })
             .opaque("CREATE INDEX evimora_memories_current_text_idx ON evimora_memories USING GIN (search_vector) WHERE stale = FALSE AND current_for_retrieval = TRUE")
             .opaque(format!("CREATE INDEX evimora_memories_current_embedding_idx ON evimora_memories USING HNSW ((embedding::vector({dimensions})) vector_cosine_ops) WHERE stale = FALSE AND current_for_retrieval = TRUE"))
@@ -104,6 +107,9 @@ fn profile_row(profile: MemoryProfile) -> MemoryProfileRow {
     MemoryProfileRow {
         id: 1,
         schema_version: profile.schema_version,
+        content_schema_id: profile.content.schema_id,
+        content_revision: profile.content.revision,
+        content_schema_hash: schema_hash_hex(&profile.content.schema_hash),
         embedding_model: profile.embedding_model,
         embedding_revision: profile.embedding_revision,
         embedding_dimensions: profile.embedding_dimensions,
@@ -114,6 +120,11 @@ fn profile_row(profile: MemoryProfile) -> MemoryProfileRow {
         reconciler_revision: profile.reconciler_revision,
         derived_index_revision: profile.derived_index_revision,
     }
+}
+
+/// Uses a scalar hex fingerprint because managed-row JSON arrays are not PostgreSQL bytea literals.
+pub(super) fn schema_hash_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn evidence_schema(table: db::schema::TableBuilder) -> db::schema::TableBuilder {
@@ -127,28 +138,12 @@ fn evidence_schema(table: db::schema::TableBuilder) -> db::schema::TableBuilder 
             &["user_key", "agent_key", "id"],
         ))
         .index(index(
-            "evimora_evidence_processing_idx",
-            &["processing_state", "processing_lease_until", "created_at"],
-        ))
-        .index(index(
             "evimora_evidence_scope_hash_idx",
             &["user_key", "agent_key", "content_hash"],
         ))
-        .check(
-            "evimora_evidence_processing_lease_pair_check",
-            "(processing_token IS NULL) = (processing_lease_until IS NULL)",
-        )
-        .check(
-            "evimora_evidence_processing_attempts_check",
-            "processing_attempts >= 0",
-        )
-        .check(
-            "evimora_evidence_terminal_lease_check",
-            "(processing_state NOT IN ('ready') AND stale = FALSE) OR processing_token IS NULL",
-        )
 }
 
-fn memory_schema(
+fn memory_table_schema(
     table: db::schema::TableBuilder,
     dimensions: i32,
     text_config: &str,
@@ -273,86 +268,4 @@ fn unique_index(name: &str, columns: &[&str]) -> db::schema::Index {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Verifies one schema extension owns exactly the fixed seven-table family.
-    #[test]
-    fn memory_schema_registers_fixed_table_family() {
-        let profile = MemoryProfile::new(
-            "model",
-            "r1",
-            3,
-            "document-v1",
-            "extract-v1",
-            "reconcile-v1",
-        );
-        let schema = db::schema().with_memory(profile).build().unwrap();
-
-        assert_eq!(schema.tables.len(), 7);
-        assert!(schema.tables.contains_key("evimora_evidence"));
-        assert!(schema.tables.contains_key("evimora_relations"));
-        assert!(schema.extensions.contains_key("vector"));
-    }
-
-    /// Verifies generated text search and specialized current indexes remain migration-owned.
-    #[test]
-    fn memory_schema_registers_generated_and_opaque_indexes() {
-        let profile = MemoryProfile::new(
-            "model",
-            "r1",
-            1536,
-            "document-v1",
-            "extract-v1",
-            "reconcile-v1",
-        );
-        let schema = db::schema().with_memory(profile).build().unwrap();
-        let memories = &schema.tables["evimora_memories"];
-
-        assert!(
-            memories
-                .columns
-                .iter()
-                .any(|column| column.name == "search_vector")
-        );
-        assert!(memories.indexes.iter().any(|index| index.name
-            == "evimora_memories_current_embedding_idx"
-            && index.is_opaque()));
-    }
-
-    /// Verifies the registered schema lowers to replayable PostgreSQL migration SQL.
-    #[test]
-    fn memory_schema_lowers_to_postgres_migration() {
-        let profile = MemoryProfile::new(
-            "model",
-            "r1",
-            1536,
-            "document-v1",
-            "extract-v1",
-            "reconcile-v1",
-        );
-        let schema = db::schema().with_memory(profile).build().unwrap();
-        let planner = db::gaman::core::OfflinePlanner::new(db::gaman::core::Dialect::Postgres);
-        let pending = planner.make_migration(schema.clone(), &[]).unwrap_err();
-        let db::gaman::core::OfflineError::NeedsInput(clarifications) = pending else {
-            panic!("opaque indexes should require explicit migration acceptance");
-        };
-        let decisions = clarifications
-            .into_iter()
-            .map(|clarification| db::gaman::core::Decision {
-                clarification_id: clarification.id,
-                answer: db::gaman::core::Answer::AcceptRisk,
-            })
-            .collect::<Vec<_>>();
-        let migration = planner
-            .make_migration(schema, &decisions)
-            .unwrap()
-            .expect("memory schema must create an initial migration");
-        let sql = planner.sql_migrate(&[migration]).unwrap().join("\n");
-
-        assert!(sql.contains("CREATE EXTENSION"));
-        assert!(sql.contains("evimora_memories_current_embedding_idx"));
-        assert!(sql.contains("ON DELETE CASCADE"));
-        assert!(sql.contains("GENERATED ALWAYS AS"));
-    }
-}
+mod tests;

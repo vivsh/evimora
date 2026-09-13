@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{MemoryId, RelationKind};
+use super::RelationKind;
 
 /// One expected or observed claim relation used by memory evaluations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,7 +15,7 @@ pub struct EvaluatedRelation {
 
 /// Measured output for one LoCoMo, LongMemEval, or local fixture case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EvaluationObservation {
+pub struct EvaluationObservation<Id> {
     /// Evidence-supported claims expected by the fixture.
     pub expected_claims: Vec<String>,
     /// Claims produced by the extractor.
@@ -29,9 +29,9 @@ pub struct EvaluationObservation {
     /// Relations produced by reconciliation.
     pub actual_relations: Vec<EvaluatedRelation>,
     /// Relevant claim IDs for the evaluated query.
-    pub relevant_memory_ids: Vec<MemoryId>,
+    pub relevant_memory_ids: Vec<Id>,
     /// Ranked claim IDs returned by retrieval.
-    pub retrieved_memory_ids: Vec<MemoryId>,
+    pub retrieved_memory_ids: Vec<Id>,
     /// Whether a temporal current/as-of/upcoming answer was correct.
     pub temporal_correct: Option<bool>,
     /// Whether the system correctly abstained or preserved ambiguity.
@@ -53,9 +53,9 @@ pub struct EvaluationObservation {
     /// End-to-end search latency in milliseconds.
     pub search_latency_ms: f64,
     /// Exact scoped vector top-K used as an HNSW recall oracle.
-    pub exact_vector_ids: Vec<MemoryId>,
+    pub exact_vector_ids: Vec<Id>,
     /// HNSW scoped vector top-K for the same query.
-    pub hnsw_vector_ids: Vec<MemoryId>,
+    pub hnsw_vector_ids: Vec<Id>,
     /// Total table and index bytes attributed to this measured fixture batch.
     pub storage_bytes: Option<u64>,
     /// Claims represented by `storage_bytes`.
@@ -113,19 +113,19 @@ pub struct MemoryEvaluationReport {
 
 /// Measured deterministic context-selection and optional recall-telemetry output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextEvaluationObservation {
+pub struct ContextEvaluationObservation<Id> {
     /// Relevant claims for the evaluated query, including claims outside the retrieval limit.
-    pub relevant_memory_ids: Vec<MemoryId>,
+    pub relevant_memory_ids: Vec<Id>,
     /// Relevant claims made available to the context assembler by retrieval.
-    pub retrieved_relevant_memory_ids: Vec<MemoryId>,
+    pub retrieved_relevant_memory_ids: Vec<Id>,
     /// Claims selected by the context assembler under the evaluated budget.
-    pub selected_memory_ids: Vec<MemoryId>,
+    pub selected_memory_ids: Vec<Id>,
     /// Claims explicitly accepted by the application.
-    pub accepted_memory_ids: Vec<MemoryId>,
+    pub accepted_memory_ids: Vec<Id>,
     /// Claims actually consumed by the application or model context.
-    pub used_memory_ids: Vec<MemoryId>,
+    pub used_memory_ids: Vec<Id>,
     /// Complete unresolved conflict components expected in retrieval output.
-    pub conflict_groups: Vec<Vec<MemoryId>>,
+    pub conflict_groups: Vec<Vec<Id>>,
     /// Selected claims that retained their evidence provenance.
     pub selected_with_provenance: usize,
     /// Unicode scalar values in the rendered context.
@@ -175,7 +175,9 @@ pub struct ContextEvaluationReport {
 
 impl ContextEvaluationReport {
     /// Computes deterministic context and telemetry aggregates from fixture observations.
-    pub fn from_observations(observations: &[ContextEvaluationObservation]) -> Self {
+    pub fn from_observations<Id: PartialEq>(
+        observations: &[ContextEvaluationObservation<Id>],
+    ) -> Self {
         let selected = observations
             .iter()
             .flat_map(|item| &item.selected_memory_ids)
@@ -230,7 +232,7 @@ impl ContextEvaluationReport {
 
 impl MemoryEvaluationReport {
     /// Computes deterministic aggregate metrics without hiding empty denominators.
-    pub fn from_observations(observations: &[EvaluationObservation]) -> Self {
+    pub fn from_observations<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> Self {
         let (extraction_precision, unsupported_claim_rate, duplicate_rate) =
             extraction_metrics(observations);
         let (relation_accuracy, conflict_rate) = relation_metrics(observations);
@@ -267,7 +269,9 @@ impl MemoryEvaluationReport {
     }
 }
 
-fn extraction_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64) {
+fn extraction_metrics<Id: PartialEq>(
+    observations: &[EvaluationObservation<Id>],
+) -> (f64, f64, f64) {
     let counts = extraction_counts(observations);
     (
         ratio(counts.0, counts.1),
@@ -276,12 +280,12 @@ fn extraction_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64)
     )
 }
 
-fn relation_metrics(observations: &[EvaluationObservation]) -> (f64, f64) {
+fn relation_metrics<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> (f64, f64) {
     let counts = relation_counts(observations);
     (ratio(counts.0, counts.1), conflict_rate(observations))
 }
 
-fn retrieval_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64) {
+fn retrieval_metrics<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> (f64, f64, f64) {
     (
         mean(observations.iter().map(retrieval_recall)),
         mean(observations.iter().map(reciprocal_rank)),
@@ -289,7 +293,7 @@ fn retrieval_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64) 
     )
 }
 
-fn correctness_metrics(observations: &[EvaluationObservation]) -> (f64, f64) {
+fn correctness_metrics<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> (f64, f64) {
     (
         optional_accuracy(observations.iter().map(|item| item.temporal_correct)),
         optional_accuracy(observations.iter().map(|item| item.abstention_correct)),
@@ -297,7 +301,7 @@ fn correctness_metrics(observations: &[EvaluationObservation]) -> (f64, f64) {
 }
 
 /// Aggregates context and provider budgets without treating absent cases as successes.
-fn cost_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64, f64) {
+fn cost_metrics<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> (f64, f64, f64, f64) {
     (
         mean(observations.iter().map(|item| item.context_tokens as f64)),
         mean(observations.iter().map(|item| item.llm_calls as f64)),
@@ -313,7 +317,9 @@ fn cost_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64, f64) 
 }
 
 /// Aggregates pipeline and search latency distributions independently.
-fn latency_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64, f64, f64, f64) {
+fn latency_metrics<Id: PartialEq>(
+    observations: &[EvaluationObservation<Id>],
+) -> (f64, f64, f64, f64, f64, f64) {
     let search = observations
         .iter()
         .map(|item| item.search_latency_ms)
@@ -337,7 +343,9 @@ fn latency_metrics(observations: &[EvaluationObservation]) -> (f64, f64, f64, f6
 }
 
 /// Counts matched, produced, unsupported, and duplicate extracted claims.
-fn extraction_counts(observations: &[EvaluationObservation]) -> (usize, usize, usize, usize) {
+fn extraction_counts<Id: PartialEq>(
+    observations: &[EvaluationObservation<Id>],
+) -> (usize, usize, usize, usize) {
     let mut matched = 0;
     let mut produced = 0;
     let mut unsupported = 0;
@@ -356,7 +364,7 @@ fn extraction_counts(observations: &[EvaluationObservation]) -> (usize, usize, u
 }
 
 /// Measures how frequently derived relations preserve unresolved conflicts.
-fn conflict_rate(observations: &[EvaluationObservation]) -> f64 {
+fn conflict_rate<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> f64 {
     let relations = observations
         .iter()
         .flat_map(|observation| &observation.actual_relations)
@@ -371,7 +379,7 @@ fn conflict_rate(observations: &[EvaluationObservation]) -> f64 {
 }
 
 /// Counts exact relation matches against fixture expectations.
-fn relation_counts(observations: &[EvaluationObservation]) -> (usize, usize) {
+fn relation_counts<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> (usize, usize) {
     observations
         .iter()
         .fold((0, 0), |(correct, total), observation| {
@@ -388,7 +396,7 @@ fn relation_counts(observations: &[EvaluationObservation]) -> (usize, usize) {
 }
 
 /// Computes recall at the K supplied by one fixture observation.
-fn retrieval_recall(observation: &EvaluationObservation) -> f64 {
+fn retrieval_recall<Id: PartialEq>(observation: &EvaluationObservation<Id>) -> f64 {
     if observation.relevant_memory_ids.is_empty() {
         return 1.0;
     }
@@ -400,7 +408,7 @@ fn retrieval_recall(observation: &EvaluationObservation) -> f64 {
     ratio(found, observation.relevant_memory_ids.len())
 }
 
-fn reciprocal_rank(observation: &EvaluationObservation) -> f64 {
+fn reciprocal_rank<Id: PartialEq>(observation: &EvaluationObservation<Id>) -> f64 {
     observation
         .retrieved_memory_ids
         .iter()
@@ -409,7 +417,9 @@ fn reciprocal_rank(observation: &EvaluationObservation) -> f64 {
 }
 
 /// Measures relevant context selection against every fixture-relevant claim.
-fn context_selection_recall(observations: &[ContextEvaluationObservation]) -> f64 {
+fn context_selection_recall<Id: PartialEq>(
+    observations: &[ContextEvaluationObservation<Id>],
+) -> f64 {
     let relevant = observations
         .iter()
         .map(|item| item.relevant_memory_ids.len())
@@ -419,7 +429,9 @@ fn context_selection_recall(observations: &[ContextEvaluationObservation]) -> f6
 }
 
 /// Measures how much retrieved relevance survives deterministic context budgeting.
-fn retrieved_relevance_retention(observations: &[ContextEvaluationObservation]) -> f64 {
+fn retrieved_relevance_retention<Id: PartialEq>(
+    observations: &[ContextEvaluationObservation<Id>],
+) -> f64 {
     let retrieved = observations
         .iter()
         .map(|item| item.retrieved_relevant_memory_ids.len())
@@ -437,17 +449,17 @@ fn retrieved_relevance_retention(observations: &[ContextEvaluationObservation]) 
 }
 
 /// Measures an explicit application outcome against fixture relevance.
-fn outcome_precision(
-    observations: &[ContextEvaluationObservation],
-    outcome: impl Fn(&ContextEvaluationObservation) -> &[MemoryId],
+fn outcome_precision<Id: PartialEq>(
+    observations: &[ContextEvaluationObservation<Id>],
+    outcome: impl Fn(&ContextEvaluationObservation<Id>) -> &[Id],
 ) -> f64 {
     let total = observations.iter().map(|item| outcome(item).len()).sum();
     ratio(relevant_outcome_count(observations, outcome), total)
 }
 
-fn relevant_outcome_count(
-    observations: &[ContextEvaluationObservation],
-    outcome: impl Fn(&ContextEvaluationObservation) -> &[MemoryId],
+fn relevant_outcome_count<Id: PartialEq>(
+    observations: &[ContextEvaluationObservation<Id>],
+    outcome: impl Fn(&ContextEvaluationObservation<Id>) -> &[Id],
 ) -> usize {
     observations
         .iter()
@@ -461,7 +473,9 @@ fn relevant_outcome_count(
 }
 
 /// Measures whether every unresolved conflict group is selected atomically.
-fn conflict_group_preservation(observations: &[ContextEvaluationObservation]) -> f64 {
+fn conflict_group_preservation<Id: PartialEq>(
+    observations: &[ContextEvaluationObservation<Id>],
+) -> f64 {
     let groups = observations
         .iter()
         .flat_map(|item| item.conflict_groups.iter().map(move |group| (item, group)))
@@ -473,13 +487,13 @@ fn conflict_group_preservation(observations: &[ContextEvaluationObservation]) ->
     ratio(preserved, groups.len())
 }
 
-fn conflict_group_is_atomic(selected: &[MemoryId], group: &[MemoryId]) -> bool {
+fn conflict_group_is_atomic<Id: PartialEq>(selected: &[Id], group: &[Id]) -> bool {
     let selected_count = group.iter().filter(|id| selected.contains(id)).count();
     selected_count == 0 || selected_count == group.len()
 }
 
 /// Compares approximate scoped neighbors with the exact vector oracle.
-fn hnsw_recall(observation: &EvaluationObservation) -> f64 {
+fn hnsw_recall<Id: PartialEq>(observation: &EvaluationObservation<Id>) -> f64 {
     if observation.exact_vector_ids.is_empty() {
         return 1.0;
     }
@@ -525,7 +539,7 @@ fn percentile(values: &[f64], percentile: f64) -> f64 {
 }
 
 /// Projects measured table and index bytes to one million claims.
-fn storage_growth(observations: &[EvaluationObservation]) -> f64 {
+fn storage_growth<Id: PartialEq>(observations: &[EvaluationObservation<Id>]) -> f64 {
     let bytes = observations
         .iter()
         .filter_map(|item| item.storage_bytes)
@@ -542,72 +556,4 @@ fn storage_growth(observations: &[EvaluationObservation]) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Verifies the report computes retrieval, unsupported-claim, and latency metrics.
-    #[test]
-    fn evaluation_report_aggregates_quality_and_latency() {
-        let id = MemoryId::new();
-        let observation = EvaluationObservation {
-            expected_claims: vec!["claim".to_owned()],
-            extracted_claims: vec!["claim".to_owned()],
-            unsupported_claims: 0,
-            duplicate_claims: 0,
-            expected_relations: Vec::new(),
-            actual_relations: Vec::new(),
-            relevant_memory_ids: vec![id],
-            retrieved_memory_ids: vec![id],
-            temporal_correct: Some(true),
-            abstention_correct: None,
-            context_tokens: 20,
-            llm_calls: 1,
-            llm_tokens: 100,
-            reconciliation_attempted: false,
-            reconciliation_queue_lag_ms: None,
-            searchable_latency_ms: 50.0,
-            reconciled_latency_ms: None,
-            search_latency_ms: 10.0,
-            exact_vector_ids: vec![id],
-            hnsw_vector_ids: vec![id],
-            storage_bytes: Some(1_000),
-            stored_claims: Some(10),
-        };
-        let report = MemoryEvaluationReport::from_observations(&[observation]);
-
-        assert_eq!(report.extraction_precision, 1.0);
-        assert_eq!(report.retrieval_recall_at_k, 1.0);
-        assert_eq!(report.search_p99_ms, 10.0);
-    }
-
-    /// Verifies context selection, explicit outcomes, conflicts, and telemetry stay separate.
-    #[test]
-    fn context_report_aggregates_budget_and_feedback_metrics() {
-        let first = MemoryId::new();
-        let second = MemoryId::new();
-        let irrelevant = MemoryId::new();
-        let observation = ContextEvaluationObservation {
-            relevant_memory_ids: vec![first, second],
-            retrieved_relevant_memory_ids: vec![first, second],
-            selected_memory_ids: vec![first, second],
-            accepted_memory_ids: vec![first, irrelevant],
-            used_memory_ids: vec![second],
-            conflict_groups: vec![vec![first, second]],
-            selected_with_provenance: 2,
-            rendered_characters: 120,
-            rendered_tokens: Some(30),
-            assembly_cpu_micros: 80.0,
-            assembly_allocations: Some(4),
-            telemetry_event_rows: 3,
-            telemetry_storage_bytes: Some(900),
-        };
-        let report = ContextEvaluationReport::from_observations(&[observation]);
-
-        assert_eq!(report.context_selection_recall, 1.0);
-        assert_eq!(report.accepted_precision, 0.5);
-        assert_eq!(report.used_precision, 1.0);
-        assert_eq!(report.conflict_group_preservation, 1.0);
-        assert_eq!(report.provenance_preservation, 1.0);
-        assert_eq!(report.telemetry_event_rows, 3);
-    }
-}
+mod tests;

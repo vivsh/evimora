@@ -20,15 +20,8 @@ pub(crate) struct EvidenceRow {
     pub observed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub processed_at: Option<DateTime<Utc>>,
-    pub processing_state: String,
-    pub processing_token: Option<Uuid>,
-    pub processing_lease_until: Option<DateTime<Utc>>,
-    pub processing_attempts: i32,
-    pub published_revision: Option<i64>,
-    pub reconciliation_state: String,
     pub extractor_revision: String,
     pub reconciler_revision: Option<String>,
-    pub error_code: Option<String>,
     pub stale: bool,
 }
 
@@ -41,6 +34,8 @@ pub(crate) struct MemoryRow {
     pub agent_key: String,
     pub evidence_id: Uuid,
     pub position: i32,
+    #[column(type = "jsonb")]
+    pub content: JsonValue,
     pub text: String,
     pub content_hash: Vec<u8>,
     pub kind: String,
@@ -118,8 +113,6 @@ pub(crate) struct MemoryScopeRow {
     pub agent_key: String,
     pub scope_revision: i64,
     pub projection_revision: i64,
-    pub reconciliation_token: Option<Uuid>,
-    pub reconciliation_lease_until: Option<DateTime<Utc>>,
     pub projection_pending: bool,
     pub projection_due_at: Option<DateTime<Utc>>,
 }
@@ -130,6 +123,9 @@ pub(crate) struct MemoryProfileRow {
     #[column(primary_key)]
     pub id: i16,
     pub schema_version: i32,
+    pub content_schema_id: String,
+    pub content_revision: String,
+    pub content_schema_hash: String,
     pub embedding_model: String,
     pub embedding_revision: String,
     pub embedding_dimensions: i32,
@@ -143,48 +139,14 @@ pub(crate) struct MemoryProfileRow {
 
 #[derive(Debug, Clone, db::Record)]
 #[table(name = "evimora_evidence")]
-pub(crate) struct EvidenceProcessingPatch {
-    pub processing_state: String,
-    pub processing_token: Option<Uuid>,
-    pub processing_lease_until: Option<DateTime<Utc>>,
-    pub processing_attempts: i32,
-    pub error_code: Option<String>,
-}
-
-#[derive(Debug, Clone, db::Record)]
-#[table(name = "evimora_evidence")]
-pub(crate) struct EvidenceFailurePatch {
-    pub processing_state: String,
-    pub processing_token: Option<Uuid>,
-    pub processing_lease_until: Option<DateTime<Utc>>,
-    pub error_code: Option<String>,
-}
-
-#[derive(Debug, Clone, db::Record)]
-#[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceReadyPatch {
     pub processed_at: Option<DateTime<Utc>>,
-    pub processing_state: String,
-    pub processing_token: Option<Uuid>,
-    pub processing_lease_until: Option<DateTime<Utc>>,
-    pub published_revision: Option<i64>,
-    pub reconciliation_state: String,
-    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, db::Record)]
 #[table(name = "evimora_evidence")]
 pub(crate) struct EvidenceStalePatch {
     pub stale: bool,
-    pub processing_token: Option<Uuid>,
-    pub processing_lease_until: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, db::Record)]
-#[table(name = "evimora_evidence")]
-pub(crate) struct EvidenceReconciliationPatch {
-    pub reconciliation_state: String,
-    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, db::Record)]
@@ -200,13 +162,6 @@ pub(crate) struct ScopeRevisionPatch {
     pub scope_revision: i64,
     pub projection_pending: bool,
     pub projection_due_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, db::Record)]
-#[table(name = "evimora_scopes")]
-pub(crate) struct ScopeLeasePatch {
-    pub reconciliation_token: Option<Uuid>,
-    pub reconciliation_lease_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, db::Record)]

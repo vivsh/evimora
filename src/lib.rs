@@ -1,8 +1,19 @@
 #![doc = include_str!("../README.md")]
 
+mod content;
+mod manager;
+
+pub use content::{ContentError, ContentProfile, ExtractionContract, MemoryContent};
 mod model;
 mod providers;
 mod recall;
+mod storage;
+
+pub use manager::{MemoryManager, MemoryManagerBuilder, MemoryManagerError};
+pub use storage::{
+    Evidence, MemoryStore, PreparedMemory, PreparedSearch, ReconciliationSnapshot,
+    ReconciliationStore,
+};
 
 /// Deterministic, backend-neutral selection and rendering of retrieved claims.
 pub mod context;
@@ -11,10 +22,9 @@ pub mod context;
 pub mod evaluation;
 
 pub use model::{
-    ClaimView, Embedding, Entity, EntityId, Evidence, EvidenceId, Memory, MemoryError, MemoryId,
-    MemoryKind, MemoryLimits, ProcessingState, ReconciliationState, RelationKind, SearchRequest,
-    SearchResult, SearchTimeline, SearchWeights, StalePolicy, TemporalMetadata, TemporalPrecision,
-    TemporalState, ValidTime,
+    ClaimView, Embedding, Memory, MemoryError, MemoryKind, MemoryLimits, RelationKind,
+    SearchRequest, SearchResult, SearchTimeline, SearchWeights, StalePolicy, TemporalMetadata,
+    TemporalPrecision, TemporalState, ValidTime,
 };
 pub use providers::{
     EmbeddingProfile, EmbeddingProvider, EntityExtractionInput, EntityExtractor, ExtractedEntity,
@@ -23,19 +33,10 @@ pub use providers::{
     ReconciliationOutcome, RerankCandidate, RerankRequest, RerankResult,
 };
 pub use recall::{
-    RecallBatch, RecallCandidate, RecallError, RecallEventKind, RecallId, RecallReceipt,
-    TrackedSearch,
+    RecallBatch, RecallCandidate, RecallError, RecallEvent, RecallEventKind, RecallId,
+    RecallReceipt, TrackedSearch,
 };
 
-/// PostgreSQL manager, schema, and typed persistence implementation.
+/// Optional PostgreSQL store, schema, and backend-specific records.
 #[cfg(feature = "postgres")]
 pub mod postgres;
-
-#[cfg(feature = "postgres")]
-mod manager;
-
-#[cfg(feature = "postgres")]
-pub use manager::{
-    EvidenceIngestor, EvidenceReceipt, EvidenceSubmission, MemoryManager, MemoryManagerBuilder,
-    MemoryManagerError, MemoryReconciliation, MemoryRetriever, ReconciliationMode,
-};

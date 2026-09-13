@@ -4,15 +4,19 @@ use async_trait::async_trait;
 #[cfg(feature = "recall-postgres")]
 use evimora::context::AssembledContext;
 use evimora::context::{ContextAssembler, ContextError, ContextOptions};
+use evimora::postgres::{
+    EvidenceId, EvidenceSubmission, MemoryId, MemoryProfile, PostgresStore, PostgresStoreError,
+};
 #[cfg(feature = "recall-postgres")]
 use evimora::postgres::{RecallStore, RecallStoreError};
 use evimora::{
     Embedding, EmbeddingProfile, EmbeddingProvider, ExtractedMemory, ExtractionRequest,
-    MemoryExtractor, MemoryKind, MemoryManager, MemoryManagerError, MemoryReconciler,
-    ProviderError, ReconciliationDecision, ReconciliationGroup, TemporalMetadata,
+    MemoryExtractor, MemoryKind, MemoryReconciler, ProviderError, ReconciliationDecision,
+    ReconciliationGroup, TemporalMetadata,
 };
+use evimora::{MemoryManager, MemoryManagerError};
 #[cfg(feature = "recall-postgres")]
-use evimora::{RecallBatch, RecallError, TrackedSearch};
+use evimora::{RecallBatch, RecallError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -20,12 +24,14 @@ enum ExampleError {
     #[error(transparent)]
     Database(#[from] mool::DbError),
     #[error(transparent)]
-    Memory(#[from] MemoryManagerError),
+    Memory(#[from] MemoryManagerError<PostgresStoreError>),
     #[error(transparent)]
     Context(#[from] ContextError),
+    #[error(transparent)]
+    Store(#[from] PostgresStoreError),
     #[cfg(feature = "recall-postgres")]
     #[error(transparent)]
-    Recall(#[from] RecallError),
+    Recall(#[from] RecallError<MemoryId>),
     #[cfg(feature = "recall-postgres")]
     #[error(transparent)]
     RecallStore(#[from] RecallStoreError),
@@ -44,10 +50,10 @@ impl MemoryExtractor for Extractor {
 
     async fn extract(
         &self,
-        request: ExtractionRequest,
+        request: ExtractionRequest<'_>,
     ) -> Result<Vec<ExtractedMemory>, ProviderError> {
         Ok(vec![ExtractedMemory {
-            text: request.evidence,
+            content: request.evidence,
             entities: Some(Vec::new()),
             kind: MemoryKind::Fact,
             temporal: TemporalMetadata::default(),
@@ -85,15 +91,15 @@ impl EmbeddingProvider for Embedder {
 struct Reconciler;
 
 #[async_trait]
-impl MemoryReconciler for Reconciler {
+impl MemoryReconciler<MemoryId> for Reconciler {
     fn revision(&self) -> &str {
         "example-reconciler-v1"
     }
 
     async fn reconcile(
         &self,
-        _group: ReconciliationGroup,
-    ) -> Result<Vec<ReconciliationDecision>, ProviderError> {
+        _group: &ReconciliationGroup<MemoryId>,
+    ) -> Result<Vec<ReconciliationDecision<MemoryId>>, ProviderError> {
         Ok(Vec::new())
     }
 }
@@ -102,59 +108,67 @@ impl MemoryReconciler for Reconciler {
 async fn main() -> Result<(), ExampleError> {
     let conf = mool::DbConf::from_env()?;
     let pool = mool::DbPool::from_conf(&conf).await?;
-    let manager = MemoryManager::builder(pool.clone())
+    let profile = MemoryProfile::new(
+        "example-embedding",
+        "v1",
+        3,
+        "claim-text-v1",
+        "example-extractor-v1",
+        "example-reconciler-v1",
+    );
+    // Apply memory_schema(profile.clone()) through your migration runner beforehand.
+    let store = PostgresStore::new(pool.clone(), profile);
+    let manager = MemoryManager::builder(store)
         .memory_extractor(Extractor)
         .embedding_provider(Embedder)
         .reconciler(Reconciler)
         .build()
         .await?;
-
-    let ingestor = manager.ingestor("user-42", "companion")?;
-    ingestor
-        .submit("profile:42:v1", "The user prefers aisle seats.")
+    let scope = ("user-42".to_owned(), "companion".to_owned());
+    let evidence = manager
+        .store()
+        .accept(
+            &scope,
+            EvidenceSubmission::new("profile:42:v1", "The user prefers aisle seats.")?,
+        )
         .await?;
-    manager
-        .reconciler("user-42", "companion")?
-        .reconcile_pending(16)
+    let ids = manager.ingest(&evidence).await?;
+    manager.reconcile(&scope, &ids).await?;
+    let results = manager
+        .search(&scope, "What seating does the user prefer?")
         .await?;
-    let tracked = manager
-        .retriever("user-42", "companion")?
-        .search_tracked("What seating does the user prefer?")
-        .await?;
-    let context =
-        ContextAssembler::compact().assemble(&tracked.results, ContextOptions::default())?;
-
-    #[cfg(feature = "recall-postgres")]
-    let recall_flush = queue_recall_flush(pool, &tracked, &context)?;
-
-    for result in &tracked.results {
-        println!("{:.4}: {}", result.score, result.memory.text);
+    let context = ContextAssembler::compact().assemble(&results, ContextOptions::default())?;
+    for result in &results {
+        println!("{:.4}: {}", result.score, result.memory.content);
     }
     println!("\n{}", context.rendered);
-
     #[cfg(feature = "recall-postgres")]
-    recall_flush.await??;
+    record_usage(pool, scope, &results, &context).await?;
     Ok(())
 }
 
-/// Starts an application-owned flush without adding a write to retrieval latency.
+/// Explicitly records only claims selected for context; telemetry is not a search side effect.
 #[cfg(feature = "recall-postgres")]
-fn queue_recall_flush(
+async fn record_usage(
     pool: mool::DbPool,
-    tracked: &TrackedSearch,
-    context: &AssembledContext,
-) -> Result<tokio::task::JoinHandle<Result<u64, RecallStoreError>>, RecallError> {
-    let batch = RecallBatch::used(
-        &tracked.receipt,
-        context.selected_memory_ids.iter().copied(),
-    )?;
-    let user_key = tracked.receipt.user_key.clone();
-    let agent_key = tracked.receipt.agent_key.clone();
-    Ok(tokio::spawn(async move {
-        let store = RecallStore::builder(pool).build().await?;
-        store
-            .recorder(user_key, agent_key)?
-            .record_many(&[batch])
-            .await
-    }))
+    scope: (String, String),
+    results: &[evimora::SearchResult<MemoryId, EvidenceId>],
+    context: &AssembledContext<MemoryId, EvidenceId>,
+) -> Result<(), ExampleError> {
+    let candidates = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| evimora::RecallCandidate {
+            memory_id: r.memory.id,
+            rank: (i + 1) as u32,
+        })
+        .collect();
+    let receipt = evimora::RecallReceipt::new(scope.clone(), candidates)?;
+    let batch = RecallBatch::used(&receipt, context.selected_memory_ids.iter().copied())?;
+    let store = RecallStore::builder(pool).build().await?;
+    store
+        .recorder(scope.0, scope.1)?
+        .record_many(&[batch])
+        .await?;
+    Ok(())
 }

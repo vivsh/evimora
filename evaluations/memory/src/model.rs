@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use evimora::MemoryId;
+use evimora::postgres::MemoryId;
 use serde::{Deserialize, Serialize};
 
 /// Supported public benchmark family.
@@ -12,6 +12,9 @@ pub enum DatasetKind {
     /// Cleaned LongMemEval v1 benchmark.
     #[serde(rename = "longmemeval")]
     LongMemEval,
+    /// BEAM long-conversation memory benchmark.
+    #[serde(rename = "beam")]
+    Beam,
 }
 
 /// Application-owned normalization boundary applied before Evimora ingestion.
@@ -31,6 +34,8 @@ pub struct EvaluationDataset {
     pub kind: DatasetKind,
     /// Pinned upstream revision represented by the source file.
     pub revision: String,
+    /// Exact upstream dataset variant such as `locomo10` or `beam-100k`.
+    pub variant: String,
     /// SHA-256 checksum expected for the unmodified source file.
     pub source_sha256: String,
     /// Evidence normalization policy.
@@ -95,6 +100,8 @@ pub struct EvaluationRunManifest {
     pub dataset: DatasetKind,
     /// Pinned upstream revision.
     pub dataset_revision: String,
+    /// Exact dataset variant evaluated by this run.
+    pub dataset_variant: String,
     /// Source checksum.
     pub source_sha256: String,
     /// Evidence normalization policy.
@@ -107,6 +114,10 @@ pub struct EvaluationRunManifest {
     pub candidate_limit: u32,
     /// Whether pending relations were reconciled before questions ran.
     pub reconciliation_enabled: bool,
+    /// Number of isolated histories evaluated.
+    pub evaluated_groups: usize,
+    /// Number of questions observed, including abstention and unscored items.
+    pub observed_questions: usize,
     /// Completion time.
     pub completed_at: DateTime<Utc>,
 }

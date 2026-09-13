@@ -5,10 +5,10 @@ use uuid::Uuid;
 /// Verifies the comparator proves plan separation and reports high recall on a live pgvector index.
 #[tokio::test]
 async fn compares_forced_exact_and_hnsw_paths() {
-    if std::env::var("PRAVAH_EVAL_DESTRUCTIVE_FIXTURE").as_deref() != Ok("1") {
+    if std::env::var("EVIMORA_EVAL_DESTRUCTIVE_FIXTURE").as_deref() != Ok("1") {
         return;
     }
-    let Some(database_url) = std::env::var("PRAVAH_EVAL_DATABASE_URL").ok() else {
+    let Some(database_url) = std::env::var("EVIMORA_EVAL_DATABASE_URL").ok() else {
         return;
     };
     let pool = PgPoolOptions::new()
@@ -36,6 +36,17 @@ async fn compares_forced_exact_and_hnsw_paths() {
             .to_string()
             .contains("evimora_memories_current_embedding_idx")
     );
+    write_comparison(&comparison).await;
+}
+
+async fn write_comparison(comparison: &evimora_eval::HnswComparison) {
+    let Some(path) = std::env::var_os("EVIMORA_EVAL_OUTPUT") else {
+        return;
+    };
+    let bytes = serde_json::to_vec_pretty(comparison).expect("comparison should serialize as JSON");
+    tokio::fs::write(path, bytes)
+        .await
+        .expect("comparison output should be writable");
 }
 
 async fn create_fixture(pool: &PgPool) {
@@ -62,11 +73,10 @@ async fn create_fixture(pool: &PgPool) {
         .expect("fixture statistics should be refreshed");
 }
 
-fn fixture_schema() -> [&'static str; 5] {
+fn fixture_schema() -> [&'static str; 4] {
     [
         "DROP TABLE IF EXISTS evimora_memories",
         "DROP TABLE IF EXISTS evimora_profile",
-        "CREATE EXTENSION IF NOT EXISTS vector",
         "CREATE TABLE evimora_profile (id SMALLINT PRIMARY KEY, embedding_dimensions INTEGER NOT NULL)",
         "CREATE TABLE evimora_memories (id UUID PRIMARY KEY, user_key TEXT NOT NULL, agent_key TEXT NOT NULL, embedding vector(3) NOT NULL, stale BOOLEAN NOT NULL, current_for_retrieval BOOLEAN NOT NULL)",
     ]

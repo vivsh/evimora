@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use argh::FromArgs;
 use evimora_eval::{
-    DatasetKind, EvaluationRun, EvidenceGranularity, HnswComparator, HnswComparisonOptions,
-    HnswQuery, datasets, score_retrieval,
+    BaselineOptions, DatasetKind, EvaluationRun, EvidenceGranularity, HnswComparator,
+    HnswComparisonOptions, HnswQuery, datasets, run_baseline, score_retrieval,
 };
 
 /// Normalize and score Evimora memory evaluations.
@@ -17,15 +17,46 @@ struct Args {
 #[argh(subcommand)]
 enum Command {
     Normalize(NormalizeArgs),
+    Baseline(BaselineArgs),
     Score(ScoreArgs),
     Hnsw(HnswArgs),
+}
+
+/// Run the deterministic no-provider Evimora retrieval baseline.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "baseline")]
+struct BaselineArgs {
+    /// locomo, longmemeval, or beam
+    #[argh(option)]
+    dataset: String,
+    /// session or turn
+    #[argh(option, default = "String::from(\"session\")")]
+    granularity: String,
+    /// official source file, or verified BEAM tier directory
+    #[argh(option)]
+    input: PathBuf,
+    /// postgreSQL URL with pgvector preinstalled
+    #[argh(option)]
+    database_url: String,
+    /// baseline report output JSON file
+    #[argh(option)]
+    output: PathBuf,
+    /// maximum histories; zero evaluates all histories
+    #[argh(option, default = "0")]
+    max_groups: usize,
+    /// final result count
+    #[argh(option, default = "10")]
+    limit: u32,
+    /// per-channel candidate count
+    #[argh(option, default = "50")]
+    candidate_limit: u32,
 }
 
 /// Checksum-validate and normalize an official dataset JSON file.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "normalize")]
 struct NormalizeArgs {
-    /// locomo or longmemeval
+    /// locomo, longmemeval, or beam
     #[argh(option)]
     dataset: String,
     /// session or turn
@@ -85,9 +116,23 @@ struct HnswArgs {
 async fn main() -> Result<(), evimora_eval::EvaluationError> {
     match argh::from_env::<Args>().command {
         Command::Normalize(args) => normalize(args).await,
+        Command::Baseline(args) => baseline(args).await,
         Command::Score(args) => score(args).await,
         Command::Hnsw(args) => hnsw(args).await,
     }
+}
+
+async fn baseline(args: BaselineArgs) -> Result<(), evimora_eval::EvaluationError> {
+    let kind = parse_dataset(&args.dataset)?;
+    let granularity = parse_granularity(&args.granularity)?;
+    let dataset = datasets::load_official(args.input, kind, granularity).await?;
+    let options = BaselineOptions {
+        search_limit: args.limit,
+        candidate_limit: args.candidate_limit,
+        max_groups: args.max_groups,
+    };
+    let report = run_baseline(&args.database_url, dataset, options).await?;
+    write_json(args.output, &report).await
 }
 
 async fn normalize(args: NormalizeArgs) -> Result<(), evimora_eval::EvaluationError> {
@@ -120,13 +165,14 @@ fn parse_dataset(value: &str) -> Result<DatasetKind, evimora_eval::EvaluationErr
     match value {
         "locomo" => Ok(DatasetKind::LoCoMo),
         "longmemeval" => Ok(DatasetKind::LongMemEval),
-        _ => Err(configuration("dataset must be locomo or longmemeval")),
+        "beam" => Ok(DatasetKind::Beam),
+        _ => Err(configuration(
+            "dataset must be locomo, longmemeval, or beam",
+        )),
     }
 }
 
-fn parse_granularity(
-    value: &str,
-) -> Result<EvidenceGranularity, evimora_eval::EvaluationError> {
+fn parse_granularity(value: &str) -> Result<EvidenceGranularity, evimora_eval::EvaluationError> {
     match value {
         "session" => Ok(EvidenceGranularity::Session),
         "turn" => Ok(EvidenceGranularity::Turn),

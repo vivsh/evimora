@@ -1,5 +1,11 @@
 #![cfg(feature = "postgres")]
 
+#[path = "memory_postgres_live/storage_traits.rs"]
+mod storage_traits;
+
+#[path = "memory_postgres_live/typed.rs"]
+mod typed;
+
 use std::str::FromStr;
 use std::sync::{
     Arc,
@@ -8,13 +14,14 @@ use std::sync::{
 use tokio::sync::Notify;
 
 use async_trait::async_trait;
-use evimora::postgres::{MemoryProfile, MemorySchemaExt};
+use evimora::MemoryManager;
+use evimora::postgres::{EvidenceSubmission, MemoryId, PostgresStore, StoredEvidence};
+use evimora::postgres::{MemoryProfile, memory_schema};
 use evimora::{
     Embedding, EmbeddingProfile, EmbeddingProvider, ExtractedEntity, ExtractedMemory,
-    ExtractionRequest, MemoryExtractor, MemoryKind, MemoryLimits, MemoryManager, MemoryReconciler,
-    ProcessingState, ProviderError, ReconciliationDecision, ReconciliationGroup,
-    ReconciliationOutcome, SearchRequest, SearchWeights, TemporalMetadata, TemporalPrecision,
-    TemporalState,
+    ExtractionRequest, MemoryExtractor, MemoryKind, MemoryLimits, MemoryReconciler, ProviderError,
+    ReconciliationDecision, ReconciliationGroup, ReconciliationOutcome, SearchRequest,
+    SearchWeights, TemporalMetadata, TemporalPrecision, TemporalState,
 };
 
 struct FlakyExtractor {
@@ -29,7 +36,7 @@ impl MemoryExtractor for FlakyExtractor {
 
     async fn extract(
         &self,
-        request: ExtractionRequest,
+        request: ExtractionRequest<'_>,
     ) -> Result<Vec<ExtractedMemory>, ProviderError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(ProviderError::new(
@@ -39,7 +46,7 @@ impl MemoryExtractor for FlakyExtractor {
             ));
         }
         Ok(vec![ExtractedMemory {
-            text: request.evidence,
+            content: request.evidence,
             entities: Some(vec![ExtractedEntity {
                 entity_key: "seat:aisle".to_owned(),
                 kind: "preference".to_owned(),
@@ -82,15 +89,15 @@ impl EmbeddingProvider for Embedder {
 struct Reconciler;
 
 #[async_trait]
-impl MemoryReconciler for Reconciler {
+impl MemoryReconciler<MemoryId> for Reconciler {
     fn revision(&self) -> &str {
         "live-reconciler-v1"
     }
 
     async fn reconcile(
         &self,
-        _group: ReconciliationGroup,
-    ) -> Result<Vec<ReconciliationDecision>, ProviderError> {
+        _group: &ReconciliationGroup<MemoryId>,
+    ) -> Result<Vec<ReconciliationDecision<MemoryId>>, ProviderError> {
         Ok(Vec::new())
     }
 }
@@ -111,38 +118,15 @@ impl MemoryExtractor for StaticExtractor {
 
     async fn extract(
         &self,
-        request: ExtractionRequest,
+        request: ExtractionRequest<'_>,
     ) -> Result<Vec<ExtractedMemory>, ProviderError> {
         Ok(vec![ExtractedMemory {
-            text: request.evidence,
+            content: request.evidence,
             entities: Some(Vec::new()),
             kind: MemoryKind::Fact,
             temporal: TemporalMetadata::default(),
             metadata: serde_json::json!({}),
         }])
-    }
-}
-
-struct BlockingReconciler {
-    calls: Arc<AtomicUsize>,
-    started: Arc<Notify>,
-    release: Arc<Notify>,
-}
-
-#[async_trait]
-impl MemoryReconciler for BlockingReconciler {
-    fn revision(&self) -> &str {
-        "live-reconciler-v1"
-    }
-
-    async fn reconcile(
-        &self,
-        _group: ReconciliationGroup,
-    ) -> Result<Vec<ReconciliationDecision>, ProviderError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.started.notify_one();
-        self.release.notified().await;
-        Ok(Vec::new())
     }
 }
 
@@ -156,7 +140,7 @@ impl MemoryExtractor for TemporalExtractor {
 
     async fn extract(
         &self,
-        request: ExtractionRequest,
+        request: ExtractionRequest<'_>,
     ) -> Result<Vec<ExtractedMemory>, ProviderError> {
         let valid_from = if request.evidence.contains("Paris") {
             Some(timestamp("2020-01-01T00:00:00Z"))
@@ -166,7 +150,7 @@ impl MemoryExtractor for TemporalExtractor {
             None
         };
         Ok(vec![ExtractedMemory {
-            text: request.evidence,
+            content: request.evidence,
             entities: Some(Vec::new()),
             kind: MemoryKind::State,
             temporal: TemporalMetadata {
@@ -184,19 +168,19 @@ impl MemoryExtractor for TemporalExtractor {
 struct TemporalReconciler;
 
 #[async_trait]
-impl MemoryReconciler for TemporalReconciler {
+impl MemoryReconciler<MemoryId> for TemporalReconciler {
     fn revision(&self) -> &str {
         "live-reconciler-v1"
     }
 
     async fn reconcile(
         &self,
-        group: ReconciliationGroup,
-    ) -> Result<Vec<ReconciliationDecision>, ProviderError> {
+        group: &ReconciliationGroup<MemoryId>,
+    ) -> Result<Vec<ReconciliationDecision<MemoryId>>, ProviderError> {
         let mut decisions = Vec::new();
         for new_claim in &group.new_claims {
             for candidate in &group.candidates {
-                if new_claim.text.contains("Berlin") && candidate.text.contains("Paris") {
+                if new_claim.text().contains("Berlin") && candidate.text().contains("Paris") {
                     decisions.push(ReconciliationDecision {
                         from_memory_id: new_claim.id,
                         to_memory_id: candidate.id,
@@ -214,19 +198,19 @@ impl MemoryReconciler for TemporalReconciler {
 struct ConflictReconciler;
 
 #[async_trait]
-impl MemoryReconciler for ConflictReconciler {
+impl MemoryReconciler<MemoryId> for ConflictReconciler {
     fn revision(&self) -> &str {
         "live-reconciler-v1"
     }
 
     async fn reconcile(
         &self,
-        group: ReconciliationGroup,
-    ) -> Result<Vec<ReconciliationDecision>, ProviderError> {
+        group: &ReconciliationGroup<MemoryId>,
+    ) -> Result<Vec<ReconciliationDecision<MemoryId>>, ProviderError> {
         let mut decisions = Vec::new();
         for new_claim in &group.new_claims {
             for candidate in &group.candidates {
-                if new_claim.text.contains("tea") && candidate.text.contains("tea") {
+                if new_claim.text().contains("tea") && candidate.text().contains("tea") {
                     decisions.push(ReconciliationDecision {
                         from_memory_id: new_claim.id,
                         to_memory_id: candidate.id,
@@ -247,13 +231,13 @@ impl MemoryExtractor for BlockingExtractor {
 
     async fn extract(
         &self,
-        request: ExtractionRequest,
+        request: ExtractionRequest<'_>,
     ) -> Result<Vec<ExtractedMemory>, ProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         self.release.notified().await;
         Ok(vec![ExtractedMemory {
-            text: request.evidence,
+            content: request.evidence,
             entities: Some(Vec::new()),
             kind: MemoryKind::Fact,
             temporal: TemporalMetadata::default(),
@@ -274,166 +258,32 @@ async fn evidence_pipeline_executes_on_live_postgres() {
     execute_sql(&sqlx_pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
 
-/// Verifies concurrent identical submissions execute providers once and expose processing state.
-#[tokio::test]
-#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
-async fn concurrent_submission_has_one_processing_owner() {
-    let (pool, schema_name) = test_database().await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let manager = blocking_manager(&pool, &calls, &started, &release).await;
-    let first_manager = manager.clone();
-    let first = tokio::spawn(async move {
-        first_manager
-            .ingestor("user-race", "agent")
-            .unwrap()
-            .submit("same:v1", "The user likes tea.")
-            .await
-    });
-    started.notified().await;
-    let concurrent = manager
-        .ingestor("user-race", "agent")
-        .unwrap()
-        .submit("same:v1", "The user likes tea.")
-        .await
-        .unwrap();
-    assert_eq!(concurrent.processing, ProcessingState::Processing);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    release.notify_one();
-    assert_eq!(
-        first.await.unwrap().unwrap().processing,
-        ProcessingState::Ready
-    );
-    drop(manager);
-    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
-}
-
-/// Verifies staleness fences provider output that completes after source invalidation.
-#[tokio::test]
-#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
-async fn stale_evidence_cannot_publish_inflight_claims() {
-    let (pool, schema_name) = test_database().await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let manager = blocking_manager(&pool, &calls, &started, &release).await;
-    let first_manager = manager.clone();
-    let first = tokio::spawn(async move {
-        first_manager
-            .ingestor("user-stale", "agent")
-            .unwrap()
-            .submit("source:v1", "The user likes coffee.")
-            .await
-    });
-    started.notified().await;
-    manager
-        .ingestor("user-stale", "agent")
-        .unwrap()
-        .mark_stale("source:v1")
-        .await
-        .unwrap();
-    release.notify_one();
-    assert!(first.await.unwrap().is_err());
-    let evidence = manager
-        .ingestor("user-stale", "agent")
-        .unwrap()
-        .get("source:v1")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(evidence.stale);
-    assert!(
-        manager
-            .retriever("user-stale", "agent")
-            .unwrap()
-            .search("coffee")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    drop(manager);
-    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
-}
-
-/// Verifies the scope lease prevents duplicate multi-instance reconciliation work.
-#[tokio::test]
-#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
-async fn reconciliation_scope_has_one_lease_owner() {
-    let (pool, schema_name) = test_database().await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let manager = reconciliation_blocking_manager(&pool, &calls, &started, &release).await;
-    let ingestor = manager.ingestor("user-reconcile", "agent").unwrap();
-    ingestor.submit("one", "The user likes tea.").await.unwrap();
-    ingestor
-        .submit("two", "The user likes coffee.")
-        .await
-        .unwrap();
-    let first_manager = manager.clone();
-    let first = tokio::spawn(async move {
-        first_manager
-            .reconciler("user-reconcile", "agent")
-            .unwrap()
-            .reconcile_pending(1)
-            .await
-    });
-    started.notified().await;
-    let competing = manager
-        .reconciler("user-reconcile", "agent")
-        .unwrap()
-        .reconcile_pending(1)
-        .await
-        .unwrap();
-    assert_eq!(competing, 0);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    release.notify_one();
-    assert_eq!(first.await.unwrap().unwrap(), 1);
-    drop(manager);
-    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
-}
-
 /// Verifies effective supersession, historical resolution, and stale-superseder reactivation.
 #[tokio::test]
 #[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
 async fn temporal_supersession_resolves_current_and_as_of_views() {
     let (pool, schema_name) = test_database().await;
     let manager = temporal_manager(&pool).await;
-    let ingestor = manager.ingestor("user-time", "agent").unwrap();
+    let scope = ("user-time".to_owned(), "agent".to_owned());
     let before_ingestion = chrono::Utc::now();
-    ingestor
-        .submit("home:v1", "The user lives in Paris.")
-        .await
-        .unwrap();
-    ingestor
-        .submit("home:v2", "The user lives in Berlin.")
-        .await
-        .unwrap();
-    assert_eq!(
-        manager
-            .reconciler("user-time", "agent")
-            .unwrap()
-            .reconcile_pending(10)
-            .await
-            .unwrap(),
-        2
-    );
-    assert_temporal_retrieval(&manager, &ingestor, before_ingestion).await;
+    publish(&manager, &scope, "home:v1", "The user lives in Paris.").await;
+    publish(&manager, &scope, "home:v2", "The user lives in Berlin.").await;
+
+    assert_temporal_retrieval(&manager, &scope, before_ingestion).await;
     drop(manager);
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
 
 /// Checks transaction time, valid time, and stale-superseder projection behavior.
 async fn assert_temporal_retrieval(
-    manager: &MemoryManager,
-    ingestor: &evimora::EvidenceIngestor,
+    manager: &MemoryManager<PostgresStore>,
+    scope: &(String, String),
     before_ingestion: chrono::DateTime<chrono::Utc>,
 ) {
-    let retriever = manager.retriever("user-time", "agent").unwrap();
     assert!(
-        retriever
+        manager
             .search_with(
+                scope,
                 SearchRequest::new("Where did the user live?")
                     .unwrap()
                     .history()
@@ -443,11 +293,15 @@ async fn assert_temporal_retrieval(
             .unwrap()
             .is_empty()
     );
-    let current = retriever.search("Where does the user live?").await.unwrap();
+    let current = manager
+        .search(scope, "Where does the user live?")
+        .await
+        .unwrap();
     assert_eq!(current.len(), 1);
-    assert!(current[0].memory.text.contains("Berlin"));
-    let historical = retriever
+    assert!(current[0].memory.content.contains("Berlin"));
+    let historical = manager
         .search_with(
+            scope,
             SearchRequest::new("Where did the user live?")
                 .unwrap()
                 .as_of(timestamp("2022-01-01T00:00:00Z")),
@@ -455,11 +309,14 @@ async fn assert_temporal_retrieval(
         .await
         .unwrap();
     assert_eq!(historical.len(), 1);
-    assert!(historical[0].memory.text.contains("Paris"));
-    ingestor.mark_stale("home:v2").await.unwrap();
-    let reactivated = retriever.search("Where does the user live?").await.unwrap();
+    assert!(historical[0].memory.content.contains("Paris"));
+    manager.store().mark_stale(scope, "home:v2").await.unwrap();
+    let reactivated = manager
+        .search(scope, "Where does the user live?")
+        .await
+        .unwrap();
     assert_eq!(reactivated.len(), 1);
-    assert!(reactivated[0].memory.text.contains("Paris"));
+    assert!(reactivated[0].memory.content.contains("Paris"));
 }
 
 /// Verifies oversized foreground components use archive fallback until a bounded rebuild.
@@ -472,26 +329,27 @@ async fn deferred_projection_remains_searchable_and_rebuildable() {
         ..MemoryLimits::default()
     };
     let manager = static_manager(&pool, limits).await;
-    let ingestor = manager.ingestor("user-projection", "agent").unwrap();
-    ingestor
-        .submit("same:v1", "The user prefers quiet rooms.")
-        .await
-        .unwrap();
-    ingestor
-        .submit("same:v2", "The user prefers quiet rooms.")
-        .await
-        .unwrap();
-    let reconciler = manager.reconciler("user-projection", "agent").unwrap();
-    assert_eq!(reconciler.reconcile_pending(10).await.unwrap(), 2);
+    let scope = ("user-projection".to_owned(), "agent".to_owned());
+    publish(&manager, &scope, "same:v1", "The user prefers quiet rooms.").await;
+    publish(&manager, &scope, "same:v2", "The user prefers quiet rooms.").await;
+    execute_sql(&pool, "UPDATE evimora_scopes SET projection_pending = TRUE").await;
     let results = manager
-        .retriever("user-projection", "agent")
-        .unwrap()
-        .search("quiet rooms")
+        .search(
+            &("user-projection".to_owned(), "agent".to_owned()),
+            "quiet rooms",
+        )
         .await
         .unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].support_count, 2);
-    assert_eq!(reconciler.refresh_projection(10).await.unwrap(), 2);
+    assert_eq!(
+        manager
+            .store()
+            .refresh_projection(&scope, 10)
+            .await
+            .unwrap(),
+        2
+    );
     drop(manager);
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
@@ -502,13 +360,10 @@ async fn deferred_projection_remains_searchable_and_rebuildable() {
 async fn recursive_relation_fallback_resolves_non_ranked_intermediate_claim() {
     let (pool, schema_name) = test_database().await;
     let manager = static_manager(&pool, MemoryLimits::default()).await;
-    let ingestor = manager.ingestor("user-chain", "agent").unwrap();
-    ingestor.submit("chain:v1", "anchor alpha").await.unwrap();
-    ingestor
-        .submit("chain:v2", "unranked bridge statement")
-        .await
-        .unwrap();
-    ingestor.submit("chain:v3", "anchor gamma").await.unwrap();
+    let scope = ("user-chain".to_owned(), "agent".to_owned());
+    publish(&manager, &scope, "chain:v1", "anchor alpha").await;
+    publish(&manager, &scope, "chain:v2", "unranked bridge statement").await;
+    publish(&manager, &scope, "chain:v3", "anchor gamma").await;
     seed_corroboration_chain(&pool).await;
     let mut request = SearchRequest::new("anchor").unwrap();
     request.weights = SearchWeights {
@@ -518,80 +373,12 @@ async fn recursive_relation_fallback_resolves_non_ranked_intermediate_claim() {
         temporal: 0.0,
     };
     let results = manager
-        .retriever("user-chain", "agent")
-        .unwrap()
-        .search_with(request)
+        .search_with(&("user-chain".to_owned(), "agent".to_owned()), request)
         .await
         .unwrap();
 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].support_count, 3);
-    drop(manager);
-    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
-}
-
-/// Verifies retrieval fails instead of exposing a relation component beyond its edge bound.
-#[tokio::test]
-#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
-async fn recursive_relation_fallback_rejects_partial_component() {
-    let (pool, schema_name) = test_database().await;
-    let manager = static_manager(
-        &pool,
-        MemoryLimits {
-            max_retrieval_relation_edges: 1,
-            ..MemoryLimits::default()
-        },
-    )
-    .await;
-    let ingestor = manager.ingestor("user-chain", "agent").unwrap();
-    ingestor.submit("chain:v1", "anchor alpha").await.unwrap();
-    ingestor.submit("chain:v2", "bridge").await.unwrap();
-    ingestor.submit("chain:v3", "anchor gamma").await.unwrap();
-    seed_corroboration_chain(&pool).await;
-    let error = manager
-        .retriever("user-chain", "agent")
-        .unwrap()
-        .search("anchor")
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        error,
-        evimora::MemoryManagerError::RelationExpansionLimit
-    ));
-    drop(manager);
-    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
-}
-
-/// Verifies unresolved conflicts retain and annotate both evidence-supported claims.
-#[tokio::test]
-#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
-async fn unresolved_conflicts_return_both_claims() {
-    let (pool, schema_name) = test_database().await;
-    let manager = conflict_manager(&pool).await;
-    let ingestor = manager.ingestor("user-conflict", "agent").unwrap();
-    ingestor
-        .submit("tea:v1", "The user likes tea.")
-        .await
-        .unwrap();
-    ingestor
-        .submit("tea:v2", "The user dislikes tea.")
-        .await
-        .unwrap();
-    manager
-        .reconciler("user-conflict", "agent")
-        .unwrap()
-        .reconcile_pending(10)
-        .await
-        .unwrap();
-    let results = manager
-        .retriever("user-conflict", "agent")
-        .unwrap()
-        .search("tea")
-        .await
-        .unwrap();
-    assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|result| result.conflicts.len() == 1));
     drop(manager);
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
@@ -602,12 +389,13 @@ async fn unresolved_conflicts_return_both_claims() {
 async fn current_retrieval_specialized_indexes_are_plannable() {
     let (pool, schema_name) = test_database().await;
     let manager = static_manager(&pool, MemoryLimits::default()).await;
-    manager
-        .ingestor("user-index", "agent")
-        .unwrap()
-        .submit("claim:v1", "The user likes tea.")
-        .await
-        .unwrap();
+    publish(
+        &manager,
+        &("user-index".into(), "agent".into()),
+        "claim:v1",
+        "The user likes tea.",
+    )
+    .await;
     let vector_plan = explain(
         &pool,
         "SELECT id FROM evimora_memories WHERE stale = FALSE \
@@ -630,6 +418,19 @@ async fn current_retrieval_specialized_indexes_are_plannable() {
 
 /// Creates an isolated migrated schema within the configured live test database.
 async fn test_database() -> (sqlx::PgPool, String) {
+    test_database_with_profile(MemoryProfile::new(
+        "live-embedding",
+        "v1",
+        3,
+        "claim-text-v1",
+        "live-extractor-v1",
+        "live-reconciler-v1",
+    ))
+    .await
+}
+
+/// Creates a fresh isolated schema with the selected Rust content compatibility profile.
+async fn test_database_with_profile(profile: MemoryProfile) -> (sqlx::PgPool, String) {
     let database_url = std::env::var("MEMORY_POSTGRES_DATABASE_URL")
         .expect("MEMORY_POSTGRES_DATABASE_URL must select an isolated test database");
     let admin = sqlx::postgres::PgPoolOptions::new()
@@ -639,11 +440,6 @@ async fn test_database() -> (sqlx::PgPool, String) {
         .unwrap();
     let schema = format!("evimora_test_{}", uuid::Uuid::now_v7().simple());
     execute_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
-    execute_sql(
-        &admin,
-        "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public",
-    )
-    .await;
     drop(admin);
     let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
         .unwrap()
@@ -653,7 +449,7 @@ async fn test_database() -> (sqlx::PgPool, String) {
         .connect_with(options)
         .await
         .unwrap();
-    for statement in migration_sql() {
+    for statement in migration_sql(profile) {
         execute_sql(&pool, &statement).await;
     }
     (pool, schema)
@@ -706,49 +502,9 @@ async fn insert_corroboration(
     .unwrap();
 }
 
-/// Builds a manager whose extraction can be held across competing lifecycle calls.
-async fn blocking_manager(
-    pool: &sqlx::PgPool,
-    calls: &Arc<AtomicUsize>,
-    started: &Arc<Notify>,
-    release: &Arc<Notify>,
-) -> MemoryManager {
-    MemoryManager::builder(mool::DbPool::from_pool(pool.clone()))
-        .memory_extractor(BlockingExtractor {
-            calls: Arc::clone(calls),
-            started: Arc::clone(started),
-            release: Arc::clone(release),
-        })
-        .embedding_provider(Embedder)
-        .reconciler(Reconciler)
-        .build()
-        .await
-        .unwrap()
-}
-
-/// Builds a manager whose reconciliation call can be held while another worker competes.
-async fn reconciliation_blocking_manager(
-    pool: &sqlx::PgPool,
-    calls: &Arc<AtomicUsize>,
-    started: &Arc<Notify>,
-    release: &Arc<Notify>,
-) -> MemoryManager {
-    MemoryManager::builder(mool::DbPool::from_pool(pool.clone()))
-        .memory_extractor(StaticExtractor)
-        .embedding_provider(Embedder)
-        .reconciler(BlockingReconciler {
-            calls: Arc::clone(calls),
-            started: Arc::clone(started),
-            release: Arc::clone(release),
-        })
-        .build()
-        .await
-        .unwrap()
-}
-
 /// Builds deterministic temporal providers for relation-time acceptance tests.
-async fn temporal_manager(pool: &sqlx::PgPool) -> MemoryManager {
-    MemoryManager::builder(mool::DbPool::from_pool(pool.clone()))
+async fn temporal_manager(pool: &sqlx::PgPool) -> MemoryManager<PostgresStore> {
+    MemoryManager::builder(store(pool))
         .memory_extractor(TemporalExtractor)
         .embedding_provider(Embedder)
         .reconciler(TemporalReconciler)
@@ -757,20 +513,9 @@ async fn temporal_manager(pool: &sqlx::PgPool) -> MemoryManager {
         .unwrap()
 }
 
-/// Builds deterministic conflict classification providers.
-async fn conflict_manager(pool: &sqlx::PgPool) -> MemoryManager {
-    MemoryManager::builder(mool::DbPool::from_pool(pool.clone()))
-        .memory_extractor(StaticExtractor)
-        .embedding_provider(Embedder)
-        .reconciler(ConflictReconciler)
-        .build()
-        .await
-        .unwrap()
-}
-
 /// Builds deterministic providers with caller-selected operational limits.
-async fn static_manager(pool: &sqlx::PgPool, limits: MemoryLimits) -> MemoryManager {
-    MemoryManager::builder(mool::DbPool::from_pool(pool.clone()))
+async fn static_manager(pool: &sqlx::PgPool, limits: MemoryLimits) -> MemoryManager<PostgresStore> {
+    MemoryManager::builder(store(pool))
         .memory_extractor(StaticExtractor)
         .embedding_provider(Embedder)
         .reconciler(Reconciler)
@@ -801,8 +546,11 @@ async fn explain(pool: &sqlx::PgPool, sql: &str) -> String {
 }
 
 /// Builds deterministic providers against the migrated live schema.
-async fn test_manager(pool: &sqlx::PgPool, calls: &Arc<AtomicUsize>) -> MemoryManager {
-    MemoryManager::builder(mool::DbPool::from_pool(pool.clone()))
+async fn test_manager(
+    pool: &sqlx::PgPool,
+    calls: &Arc<AtomicUsize>,
+) -> MemoryManager<PostgresStore> {
+    MemoryManager::builder(store(pool))
         .memory_extractor(FlakyExtractor {
             calls: Arc::clone(calls),
         })
@@ -814,51 +562,54 @@ async fn test_manager(pool: &sqlx::PgPool, calls: &Arc<AtomicUsize>) -> MemoryMa
 }
 
 /// Exercises failure recovery, reconciliation, isolation, representative promotion, and cascades.
-async fn exercise_pipeline(manager: &MemoryManager, calls: &Arc<AtomicUsize>) {
-    let ingestor = manager.ingestor("user-1", "agent-1").unwrap();
-    assert!(
-        ingestor
-            .submit("profile:v1", "The user prefers aisle seats.")
-            .await
-            .is_err()
-    );
-    let failed = ingestor.get("profile:v1").await.unwrap().unwrap();
-    assert_eq!(failed.processing, ProcessingState::Failed);
-
-    let receipt = ingestor.retry("profile:v1").await.unwrap();
-    assert_eq!(receipt.memory_count, 1);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    ingestor
-        .submit("profile:v2", "The user prefers aisle seats.")
+async fn exercise_pipeline(manager: &MemoryManager<PostgresStore>, calls: &Arc<AtomicUsize>) {
+    let scope = ("user-1".to_owned(), "agent-1".to_owned());
+    let evidence = manager
+        .store()
+        .accept(
+            &scope,
+            EvidenceSubmission::new("profile:v1", "The user prefers aisle seats.").unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(
+    assert!(manager.ingest(&evidence).await.is_err());
+    assert!(
         manager
-            .reconciler("user-1", "agent-1")
-            .unwrap()
-            .reconcile_pending(10)
+            .store()
+            .get(&scope, "profile:v1")
             .await
-            .unwrap(),
-        2
+            .unwrap()
+            .unwrap()
+            .processed_at
+            .is_none()
     );
-    assert_retrieval_and_lifecycle(manager, &ingestor).await;
+    let ids = manager.ingest(&evidence).await.unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    manager.reconcile(&scope, &ids).await.unwrap();
+    publish(
+        manager,
+        &scope,
+        "profile:v2",
+        "The user prefers aisle seats.",
+    )
+    .await;
+    assert_retrieval_and_lifecycle(manager, &scope).await;
 }
 
 /// Verifies search isolation, representative promotion, staleness, and deletion cascades.
 async fn assert_retrieval_and_lifecycle(
-    manager: &MemoryManager,
-    ingestor: &evimora::EvidenceIngestor,
+    manager: &MemoryManager<PostgresStore>,
+    scope: &(String, String),
 ) {
     assert_initial_retrieval(manager).await;
-    assert_stale_lifecycle(manager, ingestor).await;
+    assert_stale_lifecycle(manager, scope).await;
 }
 
 /// Checks corroboration collapse, aliases, and exact scope isolation.
-async fn assert_initial_retrieval(manager: &MemoryManager) {
+async fn assert_initial_retrieval(manager: &MemoryManager<PostgresStore>) {
     let results = manager
-        .retriever("user-1", "agent-1")
-        .unwrap()
-        .search("aisle seats")
+        .search(&("user-1".to_owned(), "agent-1".to_owned()), "aisle seats")
         .await
         .unwrap();
     assert_eq!(results.len(), 1);
@@ -873,9 +624,7 @@ async fn assert_initial_retrieval(manager: &MemoryManager) {
     };
     assert_eq!(
         manager
-            .retriever("user-1", "agent-1")
-            .unwrap()
-            .search_with(alias_request)
+            .search_with(&("user-1".to_owned(), "agent-1".to_owned()), alias_request)
             .await
             .unwrap()
             .len(),
@@ -883,9 +632,7 @@ async fn assert_initial_retrieval(manager: &MemoryManager) {
     );
     assert!(
         manager
-            .retriever("user-2", "agent-1")
-            .unwrap()
-            .search("aisle seats")
+            .search(&("user-2".to_owned(), "agent-1".to_owned()), "aisle seats")
             .await
             .unwrap()
             .is_empty()
@@ -893,42 +640,57 @@ async fn assert_initial_retrieval(manager: &MemoryManager) {
 }
 
 /// Checks representative promotion, complete staleness exclusion, and cascades.
-async fn assert_stale_lifecycle(manager: &MemoryManager, ingestor: &evimora::EvidenceIngestor) {
-    ingestor.mark_stale("profile:v1").await.unwrap();
+async fn assert_stale_lifecycle(manager: &MemoryManager<PostgresStore>, scope: &(String, String)) {
+    manager
+        .store()
+        .mark_stale(scope, "profile:v1")
+        .await
+        .unwrap();
     let promoted = manager
-        .retriever("user-1", "agent-1")
-        .unwrap()
-        .search("aisle seats")
+        .search(&("user-1".to_owned(), "agent-1".to_owned()), "aisle seats")
         .await
         .unwrap();
     assert_eq!(promoted.len(), 1);
-    assert_eq!(promoted[0].evidence_key, "profile:v2");
-    ingestor.mark_stale("profile:v2").await.unwrap();
+    assert_eq!(
+        promoted[0].memory.evidence_id,
+        manager
+            .store()
+            .get(scope, "profile:v2")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    );
+    manager
+        .store()
+        .mark_stale(scope, "profile:v2")
+        .await
+        .unwrap();
     assert!(
         manager
-            .retriever("user-1", "agent-1")
-            .unwrap()
-            .search("aisle seats")
+            .search(&("user-1".to_owned(), "agent-1".to_owned()), "aisle seats")
             .await
             .unwrap()
             .is_empty()
     );
-    ingestor.delete("profile:v1").await.unwrap();
-    ingestor.delete("profile:v2").await.unwrap();
-    assert!(ingestor.get("profile:v1").await.unwrap().is_none());
+    manager.store().delete(scope, "profile:v1").await.unwrap();
+    manager.store().delete(scope, "profile:v2").await.unwrap();
+    assert!(
+        manager
+            .store()
+            .get(scope, "profile:v1")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Lowers the fixed Mool schema into reviewed PostgreSQL migration statements.
-fn migration_sql() -> Vec<String> {
-    let profile = MemoryProfile::new(
-        "live-embedding",
-        "v1",
-        3,
-        "claim-text-v1",
-        "live-extractor-v1",
-        "live-reconciler-v1",
-    );
-    let schema = mool::schema().with_memory(profile).build().unwrap();
+fn migration_sql(profile: MemoryProfile) -> Vec<String> {
+    let schema = mool::schema()
+        .extend(memory_schema(profile))
+        .build()
+        .unwrap();
     let planner = mool::gaman::core::OfflinePlanner::new(mool::gaman::core::Dialect::Postgres);
     let pending = planner.make_migration(schema.clone(), &[]).unwrap_err();
     let mool::gaman::core::OfflineError::NeedsInput(clarifications) = pending else {
@@ -947,4 +709,36 @@ fn migration_sql() -> Vec<String> {
 
 async fn execute_sql(pool: &sqlx::PgPool, sql: &str) {
     sqlx::query(sql).execute(pool).await.unwrap();
+}
+
+/// Configures the same profile used by the isolated test migration.
+fn store(pool: &sqlx::PgPool) -> PostgresStore {
+    PostgresStore::new(
+        mool::DbPool::from_pool(pool.clone()),
+        MemoryProfile::new(
+            "live-embedding",
+            "v1",
+            3,
+            "claim-text-v1",
+            "live-extractor-v1",
+            "live-reconciler-v1",
+        ),
+    )
+}
+
+/// Publishes one source and explicitly classifies exactly its returned claim IDs.
+async fn publish(
+    manager: &MemoryManager<PostgresStore>,
+    scope: &(String, String),
+    key: &str,
+    text: &str,
+) -> Vec<MemoryId> {
+    let evidence = manager
+        .store()
+        .accept(scope, EvidenceSubmission::new(key, text).unwrap())
+        .await
+        .unwrap();
+    let ids = manager.ingest(&evidence).await.unwrap();
+    manager.reconcile(scope, &ids).await.unwrap();
+    ids
 }

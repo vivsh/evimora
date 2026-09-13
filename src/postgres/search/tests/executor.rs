@@ -3,7 +3,7 @@ use std::str::FromStr;
 use mool as db;
 use serde_json::Value as JsonValue;
 
-use super::*;
+use super::super::*;
 
 const FIXTURE_USER: &str = "relation-work-user";
 const FIXTURE_AGENT: &str = "relation-work-agent";
@@ -79,7 +79,7 @@ async fn relation_test_pool() -> (sqlx::PgPool, String) {
         .connect(&database_url)
         .await
         .unwrap();
-    let schema = format!("pravah_relation_work_{}", Uuid::now_v7().simple());
+    let schema = format!("evimora_relation_work_{}", Uuid::now_v7().simple());
     execute_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
     drop(admin);
     let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)

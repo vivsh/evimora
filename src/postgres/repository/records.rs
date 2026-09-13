@@ -1,11 +1,12 @@
 use super::*;
+use crate::postgres::{EvidenceId, MemoryId};
 
 /// Persists claims, canonical entities, and links through one caller-owned transaction.
 pub(super) async fn insert_prepared(
     session: &mut impl db::DbSession,
     evidence: &EvidenceRow,
     prepared: &[PreparedMemory],
-) -> Result<(), RepositoryError> {
+) -> Result<(), PostgresStoreError> {
     let now = Utc::now();
     let memories = prepared
         .iter()
@@ -33,7 +34,7 @@ fn memory_row(
     evidence: &EvidenceRow,
     memory: &PreparedMemory,
     now: DateTime<Utc>,
-) -> Result<MemoryRow, RepositoryError> {
+) -> Result<MemoryRow, PostgresStoreError> {
     let embedding = PgVector::from_embedding(&memory.embedding);
     Ok(MemoryRow {
         id: memory.id.as_uuid(),
@@ -41,8 +42,9 @@ fn memory_row(
         agent_key: evidence.agent_key.clone(),
         evidence_id: evidence.id,
         position: memory.position as i32,
+        content: memory.content.clone(),
         text: memory.text.clone(),
-        content_hash: normalized_sha256(&memory.text),
+        content_hash: Sha256::digest(crate::content::profile::canonical(&memory.content)?).to_vec(),
         kind: memory.kind.as_str().to_owned(),
         valid_from: memory.temporal.valid_from,
         valid_until: memory.temporal.valid_until,
@@ -61,7 +63,7 @@ async fn canonical_entities(
     session: &mut impl db::DbSession,
     evidence: &EvidenceRow,
     prepared: &[PreparedMemory],
-) -> Result<BTreeMap<String, Uuid>, RepositoryError> {
+) -> Result<BTreeMap<String, Uuid>, PostgresStoreError> {
     let mut distinct = BTreeMap::<String, ExtractedEntity>::new();
     for entity in prepared.iter().flat_map(|memory| &memory.entities) {
         distinct
@@ -76,7 +78,7 @@ async fn insert_entities<'a>(
     session: &mut impl db::DbSession,
     evidence: &EvidenceRow,
     entities: impl Iterator<Item = &'a ExtractedEntity>,
-) -> Result<(), RepositoryError> {
+) -> Result<(), PostgresStoreError> {
     let rows = entities
         .map(|entity| EntityRow {
             id: EntityId::new().as_uuid(),
@@ -112,7 +114,7 @@ async fn load_entity_ids(
     session: &mut impl db::DbSession,
     evidence: &EvidenceRow,
     keys: Vec<String>,
-) -> Result<BTreeMap<String, Uuid>, RepositoryError> {
+) -> Result<BTreeMap<String, Uuid>, PostgresStoreError> {
     if keys.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -162,50 +164,12 @@ fn entity_links(
 pub(super) async fn mark_ready(
     session: &mut impl db::DbSession,
     evidence_id: Uuid,
-    processing_token: Uuid,
-    published_revision: i64,
-    reconciliation_required: bool,
-) -> Result<(), RepositoryError> {
-    let table = EvidenceRow::table();
-    let updated = db::from(&table)
-        .filter(
-            table
-                .id
-                .eq(db::val(evidence_id))
-                .and(table.processing_token.eq(db::val(Some(processing_token)))),
-        )
-        .update(&EvidenceReadyPatch {
-            processed_at: Some(Utc::now()),
-            processing_state: "ready".to_owned(),
-            processing_token: None,
-            processing_lease_until: None,
-            published_revision: Some(published_revision),
-            reconciliation_state: if reconciliation_required {
-                "pending"
-            } else {
-                "not_required"
-            }
-            .to_owned(),
-            error_code: None,
-        })
-        .exec(session)
-        .await?;
-    if updated != 1 {
-        return Err(RepositoryError::ProcessingSuperseded);
-    }
-    Ok(())
-}
-
-pub(super) async fn set_reconciliation_ready(
-    session: &mut impl db::DbSession,
-    evidence_id: Uuid,
-) -> Result<(), RepositoryError> {
+) -> Result<(), PostgresStoreError> {
     let table = EvidenceRow::table();
     db::from(&table)
         .filter(table.id.eq(db::val(evidence_id)))
-        .update(&EvidenceReconciliationPatch {
-            reconciliation_state: "ready".to_owned(),
-            error_code: None,
+        .update(&EvidenceReadyPatch {
+            processed_at: Some(Utc::now()),
         })
         .exec(session)
         .await?;
@@ -214,9 +178,9 @@ pub(super) async fn set_reconciliation_ready(
 
 pub(super) fn relation_rows(
     evidence: &EvidenceRow,
-    decisions: &[ReconciliationDecision],
+    decisions: &[ReconciliationDecision<MemoryId>],
     revision: &str,
-) -> Result<Vec<MemoryRelationRow>, RepositoryError> {
+) -> Result<Vec<MemoryRelationRow>, PostgresStoreError> {
     let now = Utc::now();
     decisions
         .iter()
@@ -226,10 +190,10 @@ pub(super) fn relation_rows(
 
 fn relation_row(
     evidence: &EvidenceRow,
-    decision: &ReconciliationDecision,
+    decision: &ReconciliationDecision<MemoryId>,
     revision: &str,
     now: DateTime<Utc>,
-) -> Result<Option<MemoryRelationRow>, RepositoryError> {
+) -> Result<Option<MemoryRelationRow>, PostgresStoreError> {
     let (kind, effective_at, symmetric) = match decision.outcome {
         ReconciliationOutcome::Independent => return Ok(None),
         ReconciliationOutcome::Corroborates => ("corroborates", None, true),
@@ -258,9 +222,9 @@ pub(super) fn canonical_relation_ids(
     from: Uuid,
     to: Uuid,
     symmetric: bool,
-) -> Result<(Uuid, Uuid), RepositoryError> {
+) -> Result<(Uuid, Uuid), PostgresStoreError> {
     if from == to {
-        return Err(RepositoryError::InvalidStoredData(
+        return Err(PostgresStoreError::InvalidStoredData(
             "self relation".to_owned(),
         ));
     }
@@ -306,9 +270,9 @@ pub(super) fn scope_filter(
         .and(table.agent_key.eq(db::val(agent_key.to_owned())))
 }
 
-pub(super) fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, RepositoryError> {
-    Ok(Evidence {
-        id: row.id.to_string().parse().map_err(invalid_uuid)?,
+pub(super) fn evidence_from_row(row: EvidenceRow) -> Result<StoredEvidence, PostgresStoreError> {
+    Ok(StoredEvidence {
+        id: row.id.into(),
         user_key: row.user_key,
         agent_key: row.agent_key,
         evidence_key: row.evidence_key,
@@ -317,19 +281,19 @@ pub(super) fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, Repository
         observed_at: row.observed_at,
         created_at: row.created_at,
         stale: row.stale,
-        processing: processing_state(&row.processing_state)?,
-        reconciliation: reconciliation_state(&row.reconciliation_state)?,
+        processed_at: row.processed_at,
     })
 }
 
-pub(crate) fn memory_from_row(row: MemoryRow) -> Result<Memory, RepositoryError> {
+pub(crate) fn memory_from_row<C: crate::MemoryContent>(
+    row: MemoryRow,
+) -> Result<Memory<MemoryId, EvidenceId, C>, PostgresStoreError> {
     Ok(Memory {
-        id: row.id.to_string().parse().map_err(invalid_uuid)?,
-        evidence_id: row.evidence_id.to_string().parse().map_err(invalid_uuid)?,
-        user_key: row.user_key,
-        agent_key: row.agent_key,
+        id: row.id.into(),
+        evidence_id: row.evidence_id.into(),
         position: row.position as u32,
-        text: row.text,
+        content: serde_json::from_value(row.content)
+            .map_err(|_| crate::ContentError::InvalidJson)?,
         kind: memory_kind(&row.kind)?,
         temporal: TemporalMetadata {
             valid_from: row.valid_from,
@@ -340,36 +304,10 @@ pub(crate) fn memory_from_row(row: MemoryRow) -> Result<Memory, RepositoryError>
         },
         metadata: row.metadata,
         stale: row.stale,
-        current_for_retrieval: row.current_for_retrieval,
     })
 }
 
-fn invalid_uuid(error: uuid::Error) -> RepositoryError {
-    RepositoryError::InvalidStoredData(error.to_string())
-}
-
-fn processing_state(value: &str) -> Result<ProcessingState, RepositoryError> {
-    match value {
-        "pending" => Ok(ProcessingState::Pending),
-        "processing" => Ok(ProcessingState::Processing),
-        "ready" => Ok(ProcessingState::Ready),
-        "failed" => Ok(ProcessingState::Failed),
-        _ => Err(invalid_enum("processing state", value)),
-    }
-}
-
-fn reconciliation_state(value: &str) -> Result<ReconciliationState, RepositoryError> {
-    match value {
-        "not_required" => Ok(ReconciliationState::NotRequired),
-        "pending" => Ok(ReconciliationState::Pending),
-        "processing" => Ok(ReconciliationState::Processing),
-        "ready" => Ok(ReconciliationState::Ready),
-        "failed" => Ok(ReconciliationState::Failed),
-        _ => Err(invalid_enum("reconciliation state", value)),
-    }
-}
-
-fn memory_kind(value: &str) -> Result<MemoryKind, RepositoryError> {
+fn memory_kind(value: &str) -> Result<MemoryKind, PostgresStoreError> {
     match value {
         "fact" => Ok(MemoryKind::Fact),
         "event" => Ok(MemoryKind::Event),
@@ -381,7 +319,7 @@ fn memory_kind(value: &str) -> Result<MemoryKind, RepositoryError> {
     }
 }
 
-fn temporal_precision(value: &str) -> Result<TemporalPrecision, RepositoryError> {
+fn temporal_precision(value: &str) -> Result<TemporalPrecision, PostgresStoreError> {
     match value {
         "unknown" => Ok(TemporalPrecision::Unknown),
         "year" => Ok(TemporalPrecision::Year),
@@ -392,7 +330,7 @@ fn temporal_precision(value: &str) -> Result<TemporalPrecision, RepositoryError>
     }
 }
 
-fn temporal_state(value: &str) -> Result<TemporalState, RepositoryError> {
+fn temporal_state(value: &str) -> Result<TemporalState, PostgresStoreError> {
     match value {
         "unspecified" => Ok(TemporalState::Unspecified),
         "ongoing" => Ok(TemporalState::Ongoing),
@@ -401,6 +339,6 @@ fn temporal_state(value: &str) -> Result<TemporalState, RepositoryError> {
     }
 }
 
-fn invalid_enum(name: &str, value: &str) -> RepositoryError {
-    RepositoryError::InvalidStoredData(format!("unknown {name}: {value}"))
+fn invalid_enum(name: &str, value: &str) -> PostgresStoreError {
+    PostgresStoreError::InvalidStoredData(format!("unknown {name}: {value}"))
 }

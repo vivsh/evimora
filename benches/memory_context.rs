@@ -2,7 +2,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use evimora::context::{ContextAssembler, ContextError, ContextOptions};
-use evimora::{EvidenceId, Memory, MemoryId, MemoryKind, SearchResult, TemporalMetadata};
+use evimora::{Memory, MemoryKind, SearchResult, TemporalMetadata};
 
 #[cfg(debug_assertions)]
 const ITERATIONS: usize = 100;
@@ -41,8 +41,8 @@ fn run() -> Result<(), ContextError> {
 }
 
 fn latency_samples(
-    assembler: &ContextAssembler,
-    results: &[SearchResult],
+    assembler: &ContextAssembler<uuid::Uuid, uuid::Uuid>,
+    results: &[SearchResult<uuid::Uuid, uuid::Uuid>],
     options: &ContextOptions,
 ) -> Result<Vec<f64>, ContextError> {
     let mut samples = Vec::with_capacity(SAMPLES);
@@ -56,11 +56,10 @@ fn latency_samples(
     Ok(samples)
 }
 
-fn fixture(count: usize) -> Vec<SearchResult> {
+fn fixture(count: usize) -> Vec<SearchResult<uuid::Uuid, uuid::Uuid>> {
     (0..count)
         .map(|position| SearchResult {
             memory: memory(position),
-            evidence_key: format!("document:benchmark:{position}"),
             score: 1.0 / (position + 1) as f64,
             rerank_score: None,
             support_count: position as u32 % 3 + 1,
@@ -69,20 +68,17 @@ fn fixture(count: usize) -> Vec<SearchResult> {
         .collect()
 }
 
-fn memory(position: usize) -> Memory {
+fn memory(position: usize) -> Memory<uuid::Uuid, uuid::Uuid> {
     Memory {
-        id: MemoryId::new(),
-        evidence_id: EvidenceId::new(),
-        user_key: "benchmark-user".to_owned(),
-        agent_key: "benchmark-agent".to_owned(),
+        id: uuid::Uuid::now_v7(),
+        evidence_id: uuid::Uuid::now_v7(),
         position: position as u32,
-        text: format!(
+        content: format!(
             "Evidence-supported benchmark claim {position} with enough text to model context use."
         ),
         kind: MemoryKind::Fact,
         temporal: TemporalMetadata::default(),
         metadata: serde_json::json!({}),
         stale: false,
-        current_for_retrieval: true,
     }
 }

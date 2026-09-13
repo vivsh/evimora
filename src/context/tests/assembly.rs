@@ -1,25 +1,21 @@
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 
-use super::*;
-use crate::{EvidenceId, Memory, MemoryKind};
+use super::super::*;
+use crate::{Memory, MemoryKind};
 
-fn result(text: &str) -> SearchResult {
+fn result(text: &str) -> SearchResult<uuid::Uuid, uuid::Uuid> {
     SearchResult {
         memory: Memory {
-            id: MemoryId::new(),
-            evidence_id: EvidenceId::new(),
-            user_key: "user".to_owned(),
-            agent_key: "agent".to_owned(),
+            id: uuid::Uuid::now_v7(),
+            evidence_id: uuid::Uuid::now_v7(),
             position: 0,
-            text: text.to_owned(),
+            content: text.to_owned(),
             kind: MemoryKind::Fact,
             temporal: TemporalMetadata::default(),
             metadata: json!({}),
             stale: false,
-            current_for_retrieval: true,
         },
-        evidence_key: format!("evidence-{text}"),
         score: 1.0,
         rerank_score: None,
         support_count: 1,
@@ -27,7 +23,7 @@ fn result(text: &str) -> SearchResult {
     }
 }
 
-fn linked_conflicts(texts: &[&str]) -> Vec<SearchResult> {
+fn linked_conflicts(texts: &[&str]) -> Vec<SearchResult<uuid::Uuid, uuid::Uuid>> {
     let mut results: Vec<_> = texts.iter().map(|text| result(text)).collect();
     for position in 0..results.len().saturating_sub(1) {
         let next = results[position + 1].memory.id;
@@ -40,17 +36,14 @@ fn linked_conflicts(texts: &[&str]) -> Vec<SearchResult> {
 #[test]
 fn compact_defaults_render_safe_claim_fields() {
     let mut input = result("The user prefers tea");
+    let source_id = input.memory.evidence_id;
     input.support_count = 3;
     input.memory.metadata = json!({"private": "excluded"});
     let context = ContextAssembler::compact()
         .assemble(&[input], ContextOptions::default())
         .expect("default context should assemble");
 
-    assert!(
-        context
-            .rendered
-            .contains("evidence=evidence-The user prefers tea")
-    );
+    assert!(context.rendered.contains(&format!("evidence={source_id}")));
     assert!(context.rendered.contains("support=3"));
     assert!(!context.rendered.contains("private"));
     assert_eq!(context.budget_used, context.rendered.chars().count());
@@ -64,14 +57,17 @@ fn duplicate_results_are_rejected() {
         .assemble(&[input.clone(), input.clone()], ContextOptions::default())
         .expect_err("duplicate memories must fail");
 
-    assert_eq!(error, ContextError::DuplicateMemoryId(input.memory.id));
+    assert_eq!(
+        error,
+        ContextError::DuplicateMemoryId(input.memory.id.to_string())
+    );
 }
 
 /// Verifies a missing conflict side never produces a partial context document.
 #[test]
 fn missing_conflict_counterpart_is_rejected() {
     let mut input = result("one side");
-    let missing = MemoryId::new();
+    let missing = uuid::Uuid::now_v7();
     input.conflicts.push(missing);
     let error = ContextAssembler::compact()
         .assemble(&[input.clone()], ContextOptions::default())
@@ -80,8 +76,8 @@ fn missing_conflict_counterpart_is_rejected() {
     assert_eq!(
         error,
         ContextError::IncompleteConflictGroup {
-            memory_id: input.memory.id,
-            conflict_id: missing,
+            memory_id: input.memory.id.to_string(),
+            conflict_id: missing.to_string(),
         }
     );
 }
@@ -322,16 +318,16 @@ fn all_character_budgets_preserve_conflict_atomicity() {
 
 struct SeparatorRenderer;
 
-impl ContextRenderer for SeparatorRenderer {
+impl ContextRenderer<uuid::Uuid, uuid::Uuid> for SeparatorRenderer {
     fn render_group(
         &self,
-        group: &ContextGroup,
+        group: &ContextGroup<uuid::Uuid, uuid::Uuid>,
         _options: &ContextOptions,
     ) -> Result<String, ContextError> {
         Ok(group
             .claims()
             .iter()
-            .map(|claim| claim.memory.text.as_str())
+            .map(|claim| claim.memory.content.as_str())
             .collect::<Vec<_>>()
             .join(" | "))
     }
@@ -370,10 +366,10 @@ fn custom_document_separators_are_budgeted_exactly() {
 
 struct FailingRenderer;
 
-impl ContextRenderer for FailingRenderer {
+impl ContextRenderer<uuid::Uuid, uuid::Uuid> for FailingRenderer {
     fn render_group(
         &self,
-        _group: &ContextGroup,
+        _group: &ContextGroup<uuid::Uuid, uuid::Uuid>,
         _options: &ContextOptions,
     ) -> Result<String, ContextError> {
         Err(ContextError::Renderer("intentional".to_owned()))

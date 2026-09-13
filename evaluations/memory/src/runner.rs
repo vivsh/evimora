@@ -1,8 +1,10 @@
 use std::{sync::Arc, time::Instant};
 
+use evimora::postgres::{EvidenceId, EvidenceSubmission, MemoryId, PostgresStore};
+use evimora::{MemoryManager, SearchRequest, SearchResult, ValidTime};
 use futures::{StreamExt, TryStreamExt, stream};
-use evimora::{EvidenceSubmission, MemoryManager, SearchRequest, SearchResult, ValidTime};
 use serde_json::json;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
@@ -13,7 +15,7 @@ use crate::{
 /// Executes an already normalized benchmark through an application-configured manager.
 #[derive(Clone)]
 pub struct EvaluationRunner {
-    manager: MemoryManager,
+    manager: Arc<MemoryManager<PostgresStore>>,
     options: Arc<RunnerOptions>,
 }
 
@@ -24,40 +26,34 @@ struct RunnerOptions {
     search_limit: u32,
     candidate_limit: u32,
     group_concurrency: usize,
-    reconciliation: Option<ReconciliationOptions>,
-}
-
-#[derive(Clone, Copy)]
-struct ReconciliationOptions {
-    batch_limit: u32,
-    max_batches: u32,
+    reconciliation: bool,
 }
 
 /// Deferred-validation builder for a reproducible evaluation runner.
 pub struct EvaluationRunnerBuilder {
-    manager: MemoryManager,
+    manager: Arc<MemoryManager<PostgresStore>>,
     system_label: Option<String>,
     user_key: String,
     agent_prefix: String,
     search_limit: u32,
     candidate_limit: u32,
     group_concurrency: usize,
-    reconciliation: Option<ReconciliationOptions>,
+    reconciliation: bool,
     errors: Vec<String>,
 }
 
 impl EvaluationRunner {
     /// Starts a builder around providers and persistence chosen by the application.
-    pub fn builder(manager: MemoryManager) -> EvaluationRunnerBuilder {
+    pub fn builder(manager: MemoryManager<PostgresStore>) -> EvaluationRunnerBuilder {
         EvaluationRunnerBuilder {
-            manager,
+            manager: Arc::new(manager),
             system_label: None,
             user_key: "evimora-eval".to_owned(),
             agent_prefix: "memory".to_owned(),
             search_limit: 10,
             candidate_limit: 50,
             group_concurrency: 1,
-            reconciliation: None,
+            reconciliation: false,
             errors: Vec::new(),
         }
     }
@@ -84,38 +80,33 @@ impl EvaluationRunner {
         index: usize,
         group: EvaluationGroup,
     ) -> Result<(usize, Vec<QuestionObservation>), EvaluationError> {
-        let agent_key = format!("{}:{run_id}:{}", self.options.agent_prefix, group.id);
-        let ingestor = self.manager.ingestor(&self.options.user_key, &agent_key)?;
+        let scope = (
+            self.options.user_key.clone(),
+            format!("{}:{run_id}:{}", self.options.agent_prefix, group.id),
+        );
+        let mut sources = BTreeMap::new();
         for evidence in &group.evidence {
-            ingestor
-                .submit_with(submission(evidence, &group.id)?)
+            let source = self
+                .manager
+                .store()
+                .accept(&scope, submission(evidence, &group.id)?)
                 .await?;
+            let ids = self.manager.ingest(&source).await?;
+            sources.insert(source.id, evidence.evidence_key.clone());
+            if self.options.reconciliation {
+                self.manager.reconcile(&scope, &ids).await?;
+            }
         }
-        self.reconcile(&agent_key).await?;
-        let retriever = self.manager.retriever(&self.options.user_key, &agent_key)?;
         let mut observations = Vec::with_capacity(group.questions.len());
         for question in &group.questions {
             let request = self.search_request(question)?;
             let started = Instant::now();
-            let results = retriever.search_with(request).await?;
-            observations.push(observation(&group.id, question, results, started));
+            let results = self.manager.search_with(&scope, request).await?;
+            observations.push(observation(
+                &group.id, question, results, &sources, started,
+            )?);
         }
         Ok((index, observations))
-    }
-
-    async fn reconcile(&self, agent_key: &str) -> Result<(), EvaluationError> {
-        let Some(options) = self.options.reconciliation else {
-            return Ok(());
-        };
-        let reconciler = self.manager.reconciler(&self.options.user_key, agent_key)?;
-        for _ in 0..options.max_batches {
-            if reconciler.reconcile_pending(options.batch_limit).await? == 0 {
-                return Ok(());
-            }
-        }
-        Err(EvaluationError::InvalidConfiguration(
-            "reconciliation did not drain within max_batches".to_owned(),
-        ))
     }
 
     fn search_request(
@@ -135,12 +126,19 @@ impl EvaluationRunner {
             run_id,
             dataset: dataset.kind,
             dataset_revision: dataset.revision.clone(),
+            dataset_variant: dataset.variant.clone(),
             source_sha256: dataset.source_sha256.clone(),
             granularity: dataset.granularity,
             system_label: self.options.system_label.clone(),
             search_limit: self.options.search_limit,
             candidate_limit: self.options.candidate_limit,
-            reconciliation_enabled: self.options.reconciliation.is_some(),
+            reconciliation_enabled: self.options.reconciliation,
+            evaluated_groups: dataset.groups.len(),
+            observed_questions: dataset
+                .groups
+                .iter()
+                .map(|group| group.questions.len())
+                .sum(),
             completed_at: chrono::Utc::now(),
         }
     }
@@ -190,16 +188,9 @@ impl EvaluationRunnerBuilder {
         self
     }
 
-    /// Drains asynchronous reconciliation before querying each history.
-    pub fn reconcile(mut self, batch_limit: u32, max_batches: u32) -> Self {
-        if batch_limit == 0 || max_batches == 0 {
-            self.errors
-                .push("reconciliation bounds must be greater than zero".to_owned());
-        }
-        self.reconciliation = Some(ReconciliationOptions {
-            batch_limit,
-            max_batches,
-        });
+    /// Classifies each published source before ingesting the next source in its history.
+    pub fn reconcile(mut self, enabled: bool) -> Self {
+        self.reconciliation = enabled;
         self
     }
 
@@ -253,22 +244,32 @@ fn submission(
 fn observation(
     group_id: &str,
     question: &crate::EvaluationQuestion,
-    results: Vec<SearchResult>,
+    results: Vec<SearchResult<MemoryId, EvidenceId>>,
+    sources: &BTreeMap<EvidenceId, String>,
     started: Instant,
-) -> QuestionObservation {
+) -> Result<QuestionObservation, EvaluationError> {
     let retrieved = results
         .into_iter()
         .enumerate()
-        .map(|(index, result)| RetrievedClaim {
-            memory_id: result.memory.id,
-            evidence_key: result.evidence_key,
-            text: result.memory.text,
-            rank: u32::try_from(index + 1).unwrap_or(u32::MAX),
-            score: result.score,
-            support_count: result.support_count,
+        .map(|(index, result)| {
+            Ok(RetrievedClaim {
+                memory_id: result.memory.id,
+                evidence_key: sources
+                    .get(&result.memory.evidence_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        EvaluationError::InvalidConfiguration(
+                            "retrieved source is absent from this history".into(),
+                        )
+                    })?,
+                text: result.memory.content,
+                rank: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                score: result.score,
+                support_count: result.support_count,
+            })
         })
-        .collect();
-    QuestionObservation {
+        .collect::<Result<Vec<_>, EvaluationError>>()?;
+    Ok(QuestionObservation {
         group_id: group_id.to_owned(),
         question_id: question.id.clone(),
         category: question.category.clone(),
@@ -276,5 +277,5 @@ fn observation(
         abstention: question.abstention,
         retrieved,
         retrieval_latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-    }
+    })
 }

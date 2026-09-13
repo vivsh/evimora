@@ -1,0 +1,28 @@
+[package]
+name = "evimora-fastembed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Opt-in local FastEmbed provider for Evimora"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/vivsh/evimora"
+readme = "README.md"
+publish = false
+
+[features]
+default = []
+ort = ["dep:fastembed", "dep:tokio"]
+
+[dependencies]
+async-trait = "0.1"
+evimora = { path = "../.." }
+fastembed = { version = "6.0.1", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"], optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "embedding_throughput"
+required-features = ["ort"]

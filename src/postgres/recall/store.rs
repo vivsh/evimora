@@ -1,3 +1,4 @@
+use crate::postgres::{EvidenceId, MemoryId};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use chrono::{DateTime, Duration, Utc};
@@ -7,7 +8,7 @@ use mool::prelude::*;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{EvidenceId, RecallBatch, RecallError, RecallReceipt};
+use crate::{RecallBatch, RecallError, RecallReceipt};
 
 use super::models::{RecallEventRow, RecallStatsRow};
 use super::sql;
@@ -237,14 +238,20 @@ pub struct RecallRecorder {
 
 impl RecallRecorder {
     /// Builds a retrieved batch using this store's configured sampling probability.
-    pub fn retrieved(&self, receipt: &RecallReceipt) -> Result<RecallBatch, RecallStoreError> {
+    pub fn retrieved(
+        &self,
+        receipt: &RecallReceipt<(String, String), MemoryId>,
+    ) -> Result<RecallBatch<(String, String), MemoryId, EvidenceId>, RecallStoreError> {
         self.validate_receipt_scope(receipt)?;
         RecallBatch::retrieved(receipt, self.store.inner.config.retrieved_sampling)
             .map_err(Into::into)
     }
 
     /// Atomically inserts one bounded set of validated batches with duplicate ignore.
-    pub async fn record_many(&self, batches: &[RecallBatch]) -> Result<u64, RecallStoreError> {
+    pub async fn record_many(
+        &self,
+        batches: &[RecallBatch<(String, String), MemoryId, EvidenceId>],
+    ) -> Result<u64, RecallStoreError> {
         let started = Instant::now();
         let result = self.record_many_inner(batches).await;
         trace_operation("record_many", started, batches.len(), &result);
@@ -252,7 +259,10 @@ impl RecallRecorder {
     }
 
     /// Validates and inserts one retry-safe event batch in a single transaction.
-    async fn record_many_inner(&self, batches: &[RecallBatch]) -> Result<u64, RecallStoreError> {
+    async fn record_many_inner(
+        &self,
+        batches: &[RecallBatch<(String, String), MemoryId, EvidenceId>],
+    ) -> Result<u64, RecallStoreError> {
         let rows = self.prepare_rows(batches)?;
         if rows.is_empty() {
             return Ok(0);
@@ -277,7 +287,7 @@ impl RecallRecorder {
 
     fn prepare_rows(
         &self,
-        batches: &[RecallBatch],
+        batches: &[RecallBatch<(String, String), MemoryId, EvidenceId>],
     ) -> Result<Vec<RecallEventRow>, RecallStoreError> {
         let count = batches.iter().try_fold(0usize, |count, batch| {
             count
@@ -299,7 +309,7 @@ impl RecallRecorder {
 
     fn append_batch_rows(
         &self,
-        batch: &RecallBatch,
+        batch: &RecallBatch<(String, String), MemoryId, EvidenceId>,
         rows: &mut Vec<RecallEventRow>,
     ) -> Result<(), RecallStoreError> {
         self.validate_batch_scope(batch)?;
@@ -326,15 +336,21 @@ impl RecallRecorder {
         Ok(())
     }
 
-    fn validate_batch_scope(&self, batch: &RecallBatch) -> Result<(), RecallStoreError> {
-        if batch.user_key() != self.user_key || batch.agent_key() != self.agent_key {
+    fn validate_batch_scope(
+        &self,
+        batch: &RecallBatch<(String, String), MemoryId, EvidenceId>,
+    ) -> Result<(), RecallStoreError> {
+        if batch.scope().0 != self.user_key || batch.scope().1 != self.agent_key {
             return Err(RecallStoreError::ScopeMismatch);
         }
         Ok(())
     }
 
-    fn validate_receipt_scope(&self, receipt: &RecallReceipt) -> Result<(), RecallStoreError> {
-        if receipt.user_key != self.user_key || receipt.agent_key != self.agent_key {
+    fn validate_receipt_scope(
+        &self,
+        receipt: &RecallReceipt<(String, String), MemoryId>,
+    ) -> Result<(), RecallStoreError> {
+        if receipt.scope.0 != self.user_key || receipt.scope.1 != self.agent_key {
             return Err(RecallStoreError::ScopeMismatch);
         }
         Ok(())
@@ -375,7 +391,7 @@ pub enum RecallStoreError {
     RetentionCutoffOverflow,
     /// Backend-neutral report validation failed.
     #[error(transparent)]
-    Recall(#[from] RecallError),
+    Recall(#[from] RecallError<MemoryId>),
     /// PostgreSQL recording or maintenance failed without affecting retrieval.
     #[error(transparent)]
     Database(#[from] db::DbError),
@@ -677,146 +693,4 @@ fn trace_operation(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::MemoryId;
-
-    fn pool() -> db::DbPool {
-        let sqlx_pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/pravah_recall_test")
-            .expect("valid lazy PostgreSQL URL");
-        db::DbPool::from_pool(sqlx_pool)
-    }
-
-    fn receipt() -> RecallReceipt {
-        RecallReceipt::new(
-            "user",
-            "agent",
-            vec![crate::RecallCandidate {
-                memory_id: MemoryId::new(),
-                rank: 1,
-            }],
-        )
-        .expect("valid receipt")
-    }
-
-    /// Verifies the hot event write remains one typed idempotent PostgreSQL statement.
-    #[test]
-    fn event_insert_plan_uses_scoped_conflict_identity() {
-        let table = RecallEventRow::table();
-        let row = RecallEventRow {
-            id: Uuid::now_v7(),
-            user_key: "user".to_owned(),
-            agent_key: "agent".to_owned(),
-            recall_id: Uuid::now_v7(),
-            memory_id: Uuid::now_v7(),
-            kind: "used".to_owned(),
-            rank: None,
-            occurred_at: Utc::now(),
-            correction_evidence_id: None,
-            sample_probability: 1.0,
-            aggregated_at: None,
-        };
-        let plan = db::from(&table)
-            .insert_many(&[row])
-            .single_statement()
-            .ignore_conflicts_on((
-                &table.user_key,
-                &table.agent_key,
-                &table.recall_id,
-                &table.memory_id,
-                &table.kind,
-            ))
-            .plan()
-            .expect("valid typed event insert");
-
-        assert!(plan.sql.contains("ON CONFLICT"));
-        assert!(
-            plan.sql
-                .contains("user_key, agent_key, recall_id, memory_id, kind")
-        );
-        assert!(plan.sql.ends_with("DO NOTHING"));
-    }
-
-    /// Verifies builder errors accumulate until the asynchronous terminal method.
-    #[tokio::test]
-    async fn builder_accumulates_configuration_errors() {
-        let result = RecallStore::builder(pool())
-            .retention(Duration::zero())
-            .use_decay_half_life(Duration::zero())
-            .retrieved_sampling(f64::NAN)
-            .max_record_batch(0)
-            .build()
-            .await;
-        assert!(matches!(
-            result,
-            Err(RecallStoreError::InvalidConfiguration(errors)) if errors.len() == 4
-        ));
-    }
-
-    /// Verifies the default recorder creates no durable retrieved rows.
-    #[tokio::test]
-    async fn default_recorder_disables_retrieved_events() {
-        let store = RecallStore::builder(pool())
-            .build()
-            .await
-            .expect("default store");
-        let recorder = store.recorder("user", "agent").expect("valid scope");
-        let batch = recorder.retrieved(&receipt()).expect("valid receipt");
-
-        assert!(batch.is_empty());
-    }
-
-    /// Verifies a recorder rejects a valid batch from another application scope.
-    #[tokio::test]
-    async fn recorder_rejects_cross_scope_batches_before_database_access() {
-        let store = RecallStore::builder(pool())
-            .build()
-            .await
-            .expect("default store");
-        let recorder = store.recorder("other", "agent").expect("valid scope");
-        let receipt = receipt();
-        let batch =
-            RecallBatch::used(&receipt, [receipt.candidates[0].memory_id]).expect("valid outcome");
-        let result = recorder.record_many(&[batch]).await;
-
-        assert!(matches!(result, Err(RecallStoreError::ScopeMismatch)));
-    }
-
-    /// Verifies recorder event bounds are enforced before opening a transaction.
-    #[tokio::test]
-    async fn recorder_rejects_oversized_batches_before_database_access() {
-        let store = RecallStore::builder(pool())
-            .max_record_batch(1)
-            .retrieved_sampling(1.0)
-            .build()
-            .await
-            .expect("valid store");
-        let receipt = RecallReceipt::new(
-            "user",
-            "agent",
-            vec![
-                crate::RecallCandidate {
-                    memory_id: MemoryId::new(),
-                    rank: 1,
-                },
-                crate::RecallCandidate {
-                    memory_id: MemoryId::new(),
-                    rank: 2,
-                },
-            ],
-        )
-        .expect("valid receipt");
-        let recorder = store.recorder("user", "agent").expect("valid scope");
-        let batch = recorder.retrieved(&receipt).expect("valid batch");
-        let result = recorder.record_many(&[batch]).await;
-
-        assert!(matches!(
-            result,
-            Err(RecallStoreError::RecordBatchTooLarge {
-                count: 2,
-                maximum: 1
-            })
-        ));
-    }
-}
+mod tests;

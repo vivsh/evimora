@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 
 /// Verifies symmetric relations use deterministic UUID ordering.
 #[test]
@@ -16,12 +16,12 @@ fn evidence_hashes_are_deterministic() {
     assert_ne!(sha256("same"), sha256("different"));
 }
 
-/// Verifies deterministic claim normalization catches casing and whitespace duplicates.
+/// Exact content identity never folds casing or whitespace.
 #[test]
-fn memory_hashes_normalize_casing_and_whitespace() {
-    assert_eq!(
-        normalized_sha256("The user likes tea."),
-        normalized_sha256("  the USER likes   tea. ")
+fn memory_content_identity_preserves_casing_and_whitespace() {
+    assert_ne!(
+        crate::content::profile::canonical(&"The user likes tea.").unwrap(),
+        crate::content::profile::canonical(&"  the USER likes   tea. ").unwrap()
     );
 }
 

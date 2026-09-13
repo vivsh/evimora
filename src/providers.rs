@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 
-use super::{Embedding, MemoryId, MemoryKind, TemporalMetadata};
+use super::{Embedding, MemoryKind, TemporalMetadata};
 
 /// Safe provider failure that excludes prompts, credentials, and raw responses.
 #[derive(Debug, Error)]
@@ -30,8 +30,10 @@ impl ProviderError {
 }
 
 /// Immutable context supplied to the one-pass memory extractor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExtractionRequest {
+#[derive(Debug, Clone)]
+pub struct ExtractionRequest<'a> {
+    /// Immutable schema and compatibility contract for this operation.
+    pub contract: &'a crate::ExtractionContract,
     /// Normalized textual evidence.
     pub evidence: String,
     /// Time anchoring relative language in the evidence.
@@ -43,7 +45,8 @@ pub struct ExtractionRequest {
 }
 
 /// One canonical entity emitted by extraction.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ExtractedEntity {
     /// Stable canonical key used inside one user/agent scope.
     pub entity_key: String,
@@ -60,10 +63,11 @@ pub struct ExtractedEntity {
 }
 
 /// One evidence-supported memory claim emitted in the single extraction call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExtractedMemory {
-    /// Concise, independently understandable claim.
-    pub text: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractedMemory<Content = String> {
+    /// Authoritative content; Rust derives its independently understandable text.
+    pub content: Content,
     /// Authoritative entities, confirmed empty entities, or omitted analysis.
     pub entities: Option<Vec<ExtractedEntity>>,
     /// Semantic memory class.
@@ -100,18 +104,22 @@ pub struct EmbeddingProfile {
 
 /// Extracts all durable claims and optionally their entities in one LLM call.
 #[async_trait]
-pub trait MemoryExtractor: Send + Sync {
+pub trait MemoryExtractor<Content: crate::MemoryContent = String>: Send + Sync {
     /// Stable extractor revision recorded with accepted evidence.
     fn revision(&self) -> &str;
 
     /// Produces zero or more evidence-supported claims in source order.
     async fn extract(
         &self,
-        request: ExtractionRequest,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError>;
+        request: ExtractionRequest<'_>,
+    ) -> Result<Vec<ExtractedMemory<Content>>, ProviderError>;
 }
 
-/// Generates embeddings for a batch of claim or query texts.
+/// Generates embeddings for claim documents and retrieval queries.
+///
+/// Existing providers can implement only [`Self::embed`]. Providers whose
+/// models distinguish document and query formats should override
+/// [`Self::embed_documents`] and [`Self::embed_queries`].
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
     /// Returns the immutable active embedding profile.
@@ -119,6 +127,16 @@ pub trait EmbeddingProvider: Send + Sync {
 
     /// Returns exactly one vector per input in input order.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError>;
+
+    /// Embeds durable claim documents in the persisted embedding format.
+    async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+        self.embed(texts).await
+    }
+
+    /// Embeds retrieval queries in the model-compatible query format.
+    async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+        self.embed(texts).await
+    }
 }
 
 /// Optional low-latency fallback and query entity extractor.
@@ -133,11 +151,11 @@ pub trait EntityExtractor: Send + Sync {
 
 /// Minimal immutable claim projection supplied to the reconciler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReconciliationClaim {
+pub struct ReconciliationClaim<Id, Content = String> {
     /// Durable claim identity.
-    pub id: MemoryId,
-    /// Immutable claim text.
-    pub text: String,
+    pub id: Id,
+    /// Complete immutable claim content, not just a rendered summary.
+    pub content: Content,
     /// Semantic memory class.
     pub kind: MemoryKind,
     /// Temporal interpretation.
@@ -146,11 +164,11 @@ pub struct ReconciliationClaim {
 
 /// Bounded claim group requiring semantic relation classification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReconciliationGroup {
+pub struct ReconciliationGroup<Id, Content = String> {
     /// Newly inserted claims.
-    pub new_claims: Vec<ReconciliationClaim>,
+    pub new_claims: Vec<ReconciliationClaim<Id, Content>>,
     /// Existing same-scope candidates.
-    pub candidates: Vec<ReconciliationClaim>,
+    pub candidates: Vec<ReconciliationClaim<Id, Content>>,
 }
 
 /// Structured relationship outcome returned by a reconciler.
@@ -171,62 +189,69 @@ pub enum ReconciliationOutcome {
 
 /// One validated classification between claim IDs in the supplied group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReconciliationDecision {
+pub struct ReconciliationDecision<Id> {
     /// First supplied claim identity.
-    pub from_memory_id: MemoryId,
+    pub from_memory_id: Id,
     /// Second supplied claim identity.
-    pub to_memory_id: MemoryId,
+    pub to_memory_id: Id,
     /// Allowed relation classification.
     pub outcome: ReconciliationOutcome,
 }
 
 /// Classifies relations without rewriting or deleting immutable claims.
 #[async_trait]
-pub trait MemoryReconciler: Send + Sync {
+pub trait MemoryReconciler<Id: Send + Sync, Content: crate::MemoryContent = String>:
+    Send + Sync
+{
     /// Stable model or policy revision recorded on derived relations.
     fn revision(&self) -> &str;
 
     /// Classifies a bounded connected claim group.
     async fn reconcile(
         &self,
-        group: ReconciliationGroup,
-    ) -> Result<Vec<ReconciliationDecision>, ProviderError>;
+        group: &ReconciliationGroup<Id, Content>,
+    ) -> Result<Vec<ReconciliationDecision<Id>>, ProviderError>;
 }
 
 /// Candidate supplied to an optional post-fusion relevance reranker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RerankCandidate {
+pub struct RerankCandidate<Id, Content = String> {
     /// Durable claim identity.
-    pub id: MemoryId,
-    /// Immutable claim text.
-    pub text: String,
+    pub id: Id,
+    /// Complete immutable claim content available to the ranking provider.
+    pub content: Content,
     /// Database hybrid-fusion score.
     pub fused_score: f64,
 }
 
 /// Bounded query and candidate set supplied outside the retrieval transaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RerankRequest {
+pub struct RerankRequest<Id, Content = String> {
     /// Original caller query.
     pub query: String,
     /// Candidates in database-fusion order.
-    pub candidates: Vec<RerankCandidate>,
+    pub candidates: Vec<RerankCandidate<Id, Content>>,
     /// Maximum independently ranked results requested by the caller.
     pub limit: u32,
 }
 
 /// One provider-scored candidate in final descending relevance order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RerankResult {
+pub struct RerankResult<Id> {
     /// Identity from the supplied candidate set.
-    pub memory_id: MemoryId,
+    pub memory_id: Id,
     /// Finite provider-specific relevance score.
     pub score: f64,
 }
 
 /// Optional post-fusion reranker invoked only by explicitly reranked searches.
 #[async_trait]
-pub trait MemoryReranker: Send + Sync {
+pub trait MemoryReranker<Id: Send + Sync, Content: crate::MemoryContent = String>:
+    Send + Sync
+{
     /// Reranks a bounded candidate set without changing claim content.
-    async fn rerank(&self, request: RerankRequest) -> Result<Vec<RerankResult>, ProviderError>;
+    async fn rerank(
+        &self,
+        request: RerankRequest<Id, Content>,
+    ) -> Result<Vec<RerankResult<Id>>, ProviderError>;
 }

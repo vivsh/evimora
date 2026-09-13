@@ -1,5 +1,6 @@
 //! Deterministic adapters from pinned upstream JSON into application evidence.
 
+mod beam;
 mod locomo;
 mod longmemeval;
 
@@ -11,6 +12,8 @@ use crate::{DatasetKind, EvaluationDataset, EvaluationError, EvidenceGranularity
 
 /// Pinned LoCoMo repository revision.
 pub const LOCOMO_REVISION: &str = "3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376";
+/// Pinned BEAM repository revision.
+pub const BEAM_REVISION: &str = "3e12035532eb85768f1a7cd779832b650c4b2ef9";
 /// SHA-256 of the pinned `data/locomo10.json` source.
 pub const LOCOMO_SHA256: &str = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4";
 /// Pinned cleaned LongMemEval dataset revision.
@@ -32,6 +35,9 @@ pub async fn load_official(
     granularity: EvidenceGranularity,
 ) -> Result<EvaluationDataset, EvaluationError> {
     let path = path.as_ref();
+    if kind == DatasetKind::Beam {
+        return beam::load(path, granularity).await;
+    }
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|error| EvaluationError::io(path, error))?;
@@ -40,6 +46,11 @@ pub async fn load_official(
     match kind {
         DatasetKind::LoCoMo => locomo::normalize(&bytes, granularity, checksum),
         DatasetKind::LongMemEval => longmemeval::normalize(&bytes, granularity, checksum),
+        DatasetKind::Beam => Err(EvaluationError::dataset(
+            "BEAM",
+            "source",
+            "BEAM must be loaded from a verified directory",
+        )),
     }
 }
 
@@ -52,6 +63,7 @@ fn validate_checksum(kind: DatasetKind, checksum: &str) -> Result<(), Evaluation
             LONGMEMEVAL_M_SHA256,
         ]
         .contains(&checksum),
+        DatasetKind::Beam => false,
     };
     if valid {
         return Ok(());
@@ -67,10 +79,11 @@ fn dataset_name(kind: DatasetKind) -> &'static str {
     match kind {
         DatasetKind::LoCoMo => "LoCoMo",
         DatasetKind::LongMemEval => "LongMemEval",
+        DatasetKind::Beam => "BEAM",
     }
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 

@@ -1,18 +1,18 @@
+use crate::postgres::{EvidenceId, MemoryId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mool as db;
 use mool::Model;
 use uuid::Uuid;
 
-use super::models::{EvidenceRow, MemoryRelationRow, MemoryRow};
-use super::repository::{MemoryRepository, RepositoryError, memory_from_row};
+use super::models::{MemoryRelationRow, MemoryRow};
+use super::repository::{MemoryRepository, PostgresStoreError, memory_from_row};
 use super::vector::PgVector;
 use crate::{
-    ClaimView, Embedding, MemoryId, SearchRequest, SearchResult, SearchTimeline, StalePolicy,
-    ValidTime,
+    ClaimView, Embedding, SearchRequest, SearchResult, SearchTimeline, StalePolicy, ValidTime,
 };
 
-pub(crate) async fn hybrid_search(
+pub(crate) async fn hybrid_search<C: crate::MemoryContent>(
     repository: &MemoryRepository,
     scope: (&str, &str),
     request: &SearchRequest,
@@ -20,7 +20,7 @@ pub(crate) async fn hybrid_search(
     dimensions: i32,
     text_search_configuration: &str,
     max_relation_edges: u32,
-) -> Result<Vec<SearchResult>, RepositoryError> {
+) -> Result<Vec<SearchResult<MemoryId, EvidenceId, C>>, PostgresStoreError> {
     let (user_key, agent_key) = scope;
     let pool = repository.pool();
     let mut transaction = pool.begin().await?;
@@ -59,7 +59,7 @@ pub(crate) async fn hybrid_search(
 async fn candidate_channels(
     session: &mut impl db::DbSession,
     context: &CandidateContext<'_>,
-) -> Result<Vec<(f64, Vec<Uuid>)>, RepositoryError> {
+) -> Result<Vec<(f64, Vec<Uuid>)>, PostgresStoreError> {
     let plan = CandidatePlan::new(
         context.request,
         context.embedding,
@@ -149,7 +149,7 @@ impl CandidatePlan {
         request: &SearchRequest,
         embedding: Option<&Embedding>,
         text_search_configuration: &str,
-    ) -> Result<db::RawQuery, RepositoryError> {
+    ) -> Result<db::RawQuery, PostgresStoreError> {
         query = query
             .bind("user_key", user_key.to_owned())
             .bind("agent_key", agent_key.to_owned())
@@ -323,7 +323,7 @@ async fn projection_is_current(
     user_key: &str,
     agent_key: &str,
     timeline: &SearchTimeline,
-) -> Result<bool, RepositoryError> {
+) -> Result<bool, PostgresStoreError> {
     if !uses_hot_projection(timeline) {
         return Ok(false);
     }
@@ -368,7 +368,7 @@ fn reciprocal_rank_fusion(
 }
 
 /// Batch-hydrates candidates, provenance, and relation neighborhoods without N+1 queries.
-async fn hydrate_results(
+async fn hydrate_results<C: crate::MemoryContent>(
     session: &mut impl db::DbSession,
     mut ranked: Vec<(Uuid, f64)>,
     minimum_relevance: f64,
@@ -376,7 +376,7 @@ async fn hydrate_results(
     result_limit: u32,
     scope: (&str, &str),
     max_relation_edges: u32,
-) -> Result<Vec<SearchResult>, RepositoryError> {
+) -> Result<Vec<SearchResult<MemoryId, EvidenceId, C>>, PostgresStoreError> {
     let ids = ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -403,46 +403,24 @@ async fn hydrate_results(
     }
     let resolution = resolve_relations(&relations, &memories, &relation_view);
     ranked = resolve_ranked(ranked, minimum_relevance, result_limit, &resolution);
-    let evidence_ids = selected_evidence_ids(&ranked, &memories)?;
-    let evidence = load_evidence_keys(session, evidence_ids.into_iter()).await?;
     let annotations = resolution.annotations();
-    assemble_results(ranked, memories, evidence, annotations)
-}
-
-/// Resolves final provenance identities before the evidence projection query.
-fn selected_evidence_ids(
-    ranked: &[(Uuid, f64)],
-    memories: &BTreeMap<Uuid, MemoryRow>,
-) -> Result<BTreeSet<Uuid>, RepositoryError> {
-    ranked
-        .iter()
-        .map(|(id, _)| {
-            memories.get(id).map(|row| row.evidence_id).ok_or_else(|| {
-                RepositoryError::InvalidStoredData("candidate memory disappeared".to_owned())
-            })
-        })
-        .collect()
+    assemble_results(ranked, memories, annotations)
 }
 
 /// Converts fully hydrated rows into ordered public search results.
-fn assemble_results(
+fn assemble_results<C: crate::MemoryContent>(
     ranked: Vec<(Uuid, f64)>,
     memories: BTreeMap<Uuid, MemoryRow>,
-    evidence: BTreeMap<Uuid, String>,
     annotations: BTreeMap<Uuid, (u32, Vec<MemoryId>)>,
-) -> Result<Vec<SearchResult>, RepositoryError> {
+) -> Result<Vec<SearchResult<MemoryId, EvidenceId, C>>, PostgresStoreError> {
     let mut results = Vec::with_capacity(ranked.len());
     for (id, score) in ranked {
         let row = memories.get(&id).ok_or_else(|| {
-            RepositoryError::InvalidStoredData("candidate memory disappeared".to_owned())
-        })?;
-        let evidence_key = evidence.get(&row.evidence_id).cloned().ok_or_else(|| {
-            RepositoryError::InvalidStoredData("candidate evidence disappeared".to_owned())
+            PostgresStoreError::InvalidStoredData("candidate memory disappeared".to_owned())
         })?;
         let (support_count, conflicts) = annotations.get(&id).cloned().unwrap_or((1, Vec::new()));
         results.push(SearchResult {
             memory: memory_from_row(row.clone())?,
-            evidence_key,
             score,
             rerank_score: None,
             support_count,
@@ -485,7 +463,7 @@ fn expand_conflicts(
 async fn load_memories(
     session: &mut impl db::DbSession,
     ids: Vec<Uuid>,
-) -> Result<BTreeMap<Uuid, MemoryRow>, RepositoryError> {
+) -> Result<BTreeMap<Uuid, MemoryRow>, PostgresStoreError> {
     let table = MemoryRow::table();
     let rows = db::from(&table)
         .filter(table.id.in_values(ids))
@@ -493,24 +471,6 @@ async fn load_memories(
         .exec(session)
         .await?;
     Ok(rows.into_iter().map(|row| (row.id, row)).collect())
-}
-
-/// Batch-loads evidence provenance keys without fetching full evidence content.
-async fn load_evidence_keys(
-    session: &mut impl db::DbSession,
-    ids: impl Iterator<Item = Uuid>,
-) -> Result<BTreeMap<Uuid, String>, RepositoryError> {
-    let ids = ids.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-    let table = EvidenceRow::table();
-    let rows = db::from(&table)
-        .filter(table.id.in_values(ids))
-        .all::<EvidenceRow>()
-        .exec(session)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.id, row.evidence_key))
-        .collect())
 }
 
 /// Recursively loads the complete bounded semantic relation view in one statement.
@@ -521,7 +481,7 @@ async fn load_relations(
     ids: Vec<Uuid>,
     view: &RelationView,
     max_edges: u32,
-) -> Result<Vec<MemoryRelationRow>, RepositoryError> {
+) -> Result<Vec<MemoryRelationRow>, PostgresStoreError> {
     let relations = db::query(RELATION_NEIGHBOURHOOD_SQL)
         .bind("memory_ids", ids)
         .bind("user_key", user_key.to_owned())
@@ -537,7 +497,7 @@ async fn load_relations(
         .all::<MemoryRelationRow>(session)
         .await?;
     if relations.len() > max_edges as usize {
-        return Err(RepositoryError::RelationExpansionLimit);
+        return Err(PostgresStoreError::RelationExpansionLimit);
     }
     Ok(relations)
 }
@@ -816,7 +776,5 @@ WHERE row_kind = 1
 LIMIT :edge_limit
 "#;
 
-#[cfg(test)]
-mod live_tests;
 #[cfg(test)]
 mod tests;

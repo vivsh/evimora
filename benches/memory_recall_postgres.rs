@@ -1,11 +1,12 @@
 use std::{env, str::FromStr, time::Instant};
 
 use chrono::Utc;
+use evimora::postgres::{EvidenceId, MemoryId};
 use evimora::postgres::{
-    MemoryProfile, MemoryRecallSchemaExt, MemorySchemaExt, RecallRecorder, RecallStore,
-    RecallStoreError,
+    MemoryProfile, RecallRecorder, RecallStore, RecallStoreError, memory_recall_schema,
+    memory_schema,
 };
-use evimora::{MemoryId, RecallBatch, RecallCandidate, RecallError, RecallReceipt};
+use evimora::{RecallBatch, RecallCandidate, RecallError, RecallReceipt};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use thiserror::Error;
 use uuid::Uuid;
@@ -151,12 +152,15 @@ async fn seed_pending_events(
 }
 
 /// Creates unique one-event outcome batches for the same valid memory claim.
-fn recall_batches(memory_id: MemoryId, count: usize) -> Result<Vec<RecallBatch>, BenchmarkError> {
+#[allow(clippy::type_complexity)]
+fn recall_batches(
+    memory_id: MemoryId,
+    count: usize,
+) -> Result<Vec<RecallBatch<(String, String), MemoryId, EvidenceId>>, BenchmarkError> {
     (0..count)
         .map(|_| {
             let receipt = RecallReceipt::new(
-                USER_KEY,
-                AGENT_KEY,
+                (USER_KEY.to_owned(), AGENT_KEY.to_owned()),
                 vec![RecallCandidate { memory_id, rank: 1 }],
             )?;
             RecallBatch::used(&receipt, [memory_id]).map_err(Into::into)
@@ -284,10 +288,7 @@ impl BenchmarkDatabase {
             .max_connections(1)
             .connect(database_url)
             .await?;
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
-            .execute(&admin)
-            .await?;
-        let schema = format!("pravah_recall_bench_{}", Uuid::now_v7().simple());
+        let schema = format!("evimora_recall_bench_{}", Uuid::now_v7().simple());
         sqlx::query(&format!("CREATE SCHEMA {schema}"))
             .execute(&admin)
             .await?;
@@ -348,8 +349,8 @@ async fn apply_memory_schema(pool: &sqlx::PgPool) -> Result<(), BenchmarkError> 
 
 fn migration_sql() -> Result<Vec<String>, BenchmarkError> {
     let schema = mool::schema()
-        .with_memory(memory_profile())
-        .with_memory_recall()
+        .extend(memory_schema(memory_profile()))
+        .extend(memory_recall_schema)
         .build()?;
     let planner = mool::gaman::core::OfflinePlanner::new(mool::gaman::core::Dialect::Postgres);
     let migration = reviewed_migration(&planner, schema)?;
@@ -405,10 +406,10 @@ async fn seed_memory(pool: &sqlx::PgPool) -> Result<MemoryId, BenchmarkError> {
     let now = Utc::now();
     seed_evidence(pool, evidence_id, now).await?;
     sqlx::query(
-        "INSERT INTO evimora_memories (id, user_key, agent_key, evidence_id, position, text, \
+        "INSERT INTO evimora_memories (id, user_key, agent_key, evidence_id, position, content, text, \
          content_hash, kind, valid_from, valid_until, event_at, temporal_precision, \
          temporal_state, embedding, metadata, created_at, stale, current_for_retrieval) \
-         VALUES ($1, $2, $3, $4, 0, $5, $6, 'fact', NULL, NULL, NULL, 'unknown', \
+         VALUES ($1, $2, $3, $4, 0, to_jsonb(CAST($5 AS text)), $5, $6, 'fact', NULL, NULL, NULL, 'unknown', \
          'unspecified', CAST($7 AS vector(3)), $8, $9, FALSE, TRUE)",
     )
     .bind(memory_id)
@@ -433,12 +434,10 @@ async fn seed_evidence(
 ) -> Result<(), BenchmarkError> {
     sqlx::query(
         "INSERT INTO evimora_evidence (id, user_key, agent_key, evidence_key, content, \
-         content_hash, metadata, observed_at, created_at, processed_at, processing_state, \
-         processing_token, processing_lease_until, processing_attempts, published_revision, \
-         reconciliation_state, extractor_revision, reconciler_revision, error_code, stale) \
-         VALUES ($1, $2, $3, 'benchmark:evidence:v1', $4, $5, $6, $7, $7, $7, 'ready', \
-         NULL, NULL, 1, 1, 'ready', 'recall-benchmark-extractor-v1', \
-         'recall-benchmark-reconciler-v1', NULL, FALSE)",
+         content_hash, metadata, observed_at, created_at, processed_at, \
+         extractor_revision, reconciler_revision, stale) \
+         VALUES ($1, $2, $3, 'benchmark:evidence:v1', $4, $5, $6, $7, $7, $7, 'recall-benchmark-extractor-v1', \
+         'recall-benchmark-reconciler-v1', FALSE)",
     )
     .bind(evidence_id)
     .bind(USER_KEY)
@@ -457,7 +456,7 @@ enum BenchmarkError {
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
-    Recall(#[from] RecallError),
+    Recall(#[from] RecallError<MemoryId>),
     #[error(transparent)]
     RecallStore(#[from] RecallStoreError),
     #[error(transparent)]

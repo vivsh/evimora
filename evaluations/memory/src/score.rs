@@ -24,6 +24,8 @@ pub struct RetrievalScore {
     pub evaluated_questions: usize,
     /// Official abstention questions excluded from retrieval recall.
     pub abstention_questions: usize,
+    /// Non-abstention questions without upstream evidence annotations.
+    pub unscored_questions: usize,
     /// Macro-average fraction of relevant evidence recovered.
     pub mean_evidence_recall: f64,
     /// Fraction of evaluated questions with at least one relevant evidence hit.
@@ -39,9 +41,14 @@ pub fn score_retrieval(observations: &[QuestionObservation]) -> RetrievalScore {
     let mut overall = Accumulator::default();
     let mut categories = BTreeMap::<String, Accumulator>::new();
     let mut abstention_questions = 0;
+    let mut unscored_questions = 0;
     for observation in observations {
-        if observation.abstention || observation.relevant_evidence_keys.is_empty() {
-            abstention_questions += usize::from(observation.abstention);
+        if observation.abstention {
+            abstention_questions += 1;
+            continue;
+        }
+        if observation.relevant_evidence_keys.is_empty() {
+            unscored_questions += 1;
             continue;
         }
         let metrics = question_metrics(observation);
@@ -54,6 +61,7 @@ pub fn score_retrieval(observations: &[QuestionObservation]) -> RetrievalScore {
     RetrievalScore {
         evaluated_questions: overall.count,
         abstention_questions,
+        unscored_questions,
         mean_evidence_recall: overall.mean_recall(),
         hit_rate: overall.hit_rate(),
         mean_reciprocal_rank: overall.mean_reciprocal_rank(),
@@ -142,7 +150,7 @@ fn safe_mean(total: f64, count: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use evimora::MemoryId;
+    use evimora::postgres::MemoryId;
 
     use super::*;
     use crate::RetrievedClaim;
@@ -190,5 +198,24 @@ mod tests {
         let score = score_retrieval(&[observation]);
         assert_eq!(score.evaluated_questions, 0);
         assert_eq!(score.abstention_questions, 1);
+        assert_eq!(score.unscored_questions, 0);
+    }
+
+    /// Verifies missing upstream provenance is reported separately from abstention.
+    #[test]
+    fn counts_unscored_questions() {
+        let observation = QuestionObservation {
+            group_id: "g".to_owned(),
+            question_id: "q_unscored".to_owned(),
+            category: "summary".to_owned(),
+            relevant_evidence_keys: Vec::new(),
+            abstention: false,
+            retrieved: Vec::new(),
+            retrieval_latency_us: 10,
+        };
+        let score = score_retrieval(&[observation]);
+        assert_eq!(score.evaluated_questions, 0);
+        assert_eq!(score.abstention_questions, 0);
+        assert_eq!(score.unscored_questions, 1);
     }
 }

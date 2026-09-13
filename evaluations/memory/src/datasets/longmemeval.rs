@@ -50,11 +50,21 @@ pub(super) fn normalize(
     Ok(EvaluationDataset {
         kind: DatasetKind::LongMemEval,
         revision: LONGMEMEVAL_REVISION.to_owned(),
+        variant: dataset_variant(&checksum).to_owned(),
         source_sha256: checksum,
         granularity,
         normalization_warnings: Vec::new(),
         groups,
     })
+}
+
+fn dataset_variant(checksum: &str) -> &'static str {
+    match checksum {
+        super::LONGMEMEVAL_S_SHA256 => "longmemeval-s-cleaned",
+        super::LONGMEMEVAL_ORACLE_SHA256 => "longmemeval-oracle",
+        super::LONGMEMEVAL_M_SHA256 => "longmemeval-m-cleaned",
+        _ => "longmemeval-unknown",
+    }
 }
 
 fn validate_item(item: &SourceItem) -> Result<(), EvaluationError> {

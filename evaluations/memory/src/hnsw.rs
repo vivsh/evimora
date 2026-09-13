@@ -94,6 +94,10 @@ pub struct HnswCase {
 /// Reproducible scoped ANN comparison and plan evidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HnswComparison {
+    /// PostgreSQL server version string.
+    pub postgres_version: String,
+    /// Installed pgvector extension version.
+    pub pgvector_version: String,
     /// Effective comparison settings.
     pub options: HnswComparisonOptions,
     /// Active memory embedding dimensions.
@@ -132,6 +136,7 @@ impl HnswComparator {
     ) -> Result<HnswComparison, EvaluationError> {
         let options = options.validate()?;
         let dimensions = self.embedding_dimensions().await?;
+        let versions = self.database_versions().await?;
         validate_queries(queries, dimensions)?;
         let plans = self
             .validate_plans(&queries[0], dimensions, options)
@@ -148,6 +153,7 @@ impl HnswComparator {
         Ok(finish_comparison(
             options,
             dimensions,
+            versions,
             plans,
             cases,
             exact_latencies,
@@ -156,12 +162,22 @@ impl HnswComparator {
     }
 
     async fn embedding_dimensions(&self) -> Result<usize, EvaluationError> {
-        let value: i32 = sqlx::query_scalar(
-            "SELECT embedding_dimensions FROM evimora_profile WHERE id = 1",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let value: i32 =
+            sqlx::query_scalar("SELECT embedding_dimensions FROM evimora_profile WHERE id = 1")
+                .fetch_one(&self.pool)
+                .await?;
         usize::try_from(value).map_err(|_| configuration("embedding dimensions are invalid"))
+    }
+
+    async fn database_versions(&self) -> Result<(String, String), EvaluationError> {
+        let postgres = sqlx::query_scalar("SELECT version()")
+            .fetch_one(&self.pool)
+            .await?;
+        let pgvector =
+            sqlx::query_scalar("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok((postgres, pgvector))
     }
 
     async fn validate_plans(
@@ -423,6 +439,7 @@ fn validate_queries(queries: &[HnswQuery], dimensions: usize) -> Result<(), Eval
 fn finish_comparison(
     options: HnswComparisonOptions,
     dimensions: usize,
+    versions: (String, String),
     plans: (JsonValue, JsonValue),
     cases: Vec<HnswCase>,
     exact_latencies: Vec<u64>,
@@ -431,6 +448,8 @@ fn finish_comparison(
     let mean_recall_at_k =
         cases.iter().map(|case| case.recall_at_k).sum::<f64>() / cases.len() as f64;
     HnswComparison {
+        postgres_version: versions.0,
+        pgvector_version: versions.1,
         options,
         embedding_dimensions: dimensions,
         mean_recall_at_k,

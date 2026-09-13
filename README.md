@@ -1,308 +1,222 @@
 # Evimora
 
-[![Crates.io](https://img.shields.io/crates/v/evimora)](https://crates.io/crates/evimora)
-[![docs.rs](https://img.shields.io/docsrs/evimora)](https://docs.rs/evimora)
-[![License](https://img.shields.io/crates/l/evimora)](LICENSE-MIT)
+Evidence-backed, temporal memory for Rust applications. Evimora extracts claims
+from application-owned evidence, coordinates embeddings and reconciliation,
+and assembles retrieved claims into bounded model context.
 
-Evimora turns immutable, application-scoped evidence into concise,
-searchable claims with provenance and temporal relationships. It can be used
-with any agent runtime or directly in an application.
+Read the [API crash course](docs/api-crash-course.md) for the complete tour.
+Run the [chat example](examples/chat.rs) for an in-memory integration with mixed
+native keys and no PostgreSQL dependency:
 
-Applications own authorization, evidence normalization, scheduling, and
-retention. Evimora owns extraction orchestration, immutable claims,
-staleness propagation, reconciliation, and retrieval.
+```sh
+cargo run --example chat
+```
+
+Its deterministic providers demonstrate integration, not semantic model quality.
 
 ## Installation
 
-Enable PostgreSQL memory support:
-
 ```toml
-evimora = { version = "0.1.0", features = ["postgres"] }
+[dependencies]
+evimora = { path = "../evimora" }
 ```
 
-Add `recall-postgres` only when the application also wants durable,
-observe-only recall outcomes. It includes `postgres`; ordinary retrieval
-does not require the optional telemetry tables.
+The default feature set is empty. Enable `postgres` for the bundled pgvector
+store, or `recall-postgres` for that store plus optional recall telemetry.
+Custom stores require no PostgreSQL, SQLx, Mool or Tokio runtime dependency.
 
-The default feature set contains backend-neutral memory values, provider
-traits, deterministic context assembly, recall receipts, and evaluation
-primitives. It does not pull in PostgreSQL, Mool, SQLx, or Tokio.
-
-Evimora accepts normalized text as immutable evidence, calls your
-extractor once, embeds the resulting concise claims in a batch, and makes them
-searchable before optional background reconciliation finishes.
-
-Register the fixed table family in the application's normal Mool/Gaman schema:
+## One application API
 
 ```rust,ignore
-use evimora::postgres::{MemoryProfile, MemorySchemaExt};
+use evimora::MemoryManager;
 
-let profile = MemoryProfile::new(
-    "text-embedding-model",
-    "2026-08",
-    1536,
-    "claim-text-v1",
-    "memory-extractor-v1",
-    "memory-reconciler-v1",
-);
-
-let schema = mool::schema()
-    // .model::<ApplicationModel>()
-    .with_memory(profile)
-    .build()?;
-# Ok::<(), mool::schema::SchemaLoadError>(())
-```
-
-Generate, review, and apply that schema through the application's migration
-workflow. `MemoryManager::build()` validates the migrated singleton profile; it
-never creates or alters tables at runtime.
-
-Construct the manager with application-selected providers:
-
-```rust,ignore
-let manager = MemoryManager::builder(pool)
-    .memory_extractor(memory_extractor)
-    .embedding_provider(embedding_provider)
-    .entity_extractor(entity_extractor) // optional
-    .reconciler(reconciler)
-    .reranker(reranker) // optional; used only when a search requests it
-    .limits(MemoryLimits::default())
+let memory = MemoryManager::builder(store)
+    .memory_extractor(extractor)
+    .embedding_provider(embedder)
+    .reconciler(reconciler) // optional; required only for reconcile()
     .build()
     .await?;
+
+let ids = memory.ingest(&evidence).await?;
+memory.reconcile(&scope, &ids).await?;
+let results = memory.search(&scope, "preferred seating").await?;
 ```
 
-Submit one already-normalized evidence item. The key is idempotent within its
-`(user_key, agent_key)` scope:
+The builder also accepts optional entity extraction, reranking and operation
+limits. It compiles a reusable content-schema validator and checks content and embedding compatibility; it never creates
+tables, starts workers or acquires processing leases.
 
-```rust,ignore
-let receipt = manager
-    .ingestor(user_id.to_string(), agent_id.to_string())?
-    .submit("profile:42:v3", "The user prefers aisle seats.")
-    .await?;
+## Application-owned storage
 
-assert!(matches!(receipt.processing, ProcessingState::Ready));
+Implement `Evidence` on your original source record: borrow content through
+`content()` and supply `observed_at()`. Implement `MemoryStore` with your own
+`Content`, `Evidence`, `Scope`, `EvidenceId`, `MemoryId` and `Error` associated types.
+Use `type Content = String` for ordinary text memories. The store validates both profiles, publishes complete claim batches
+and searches with the requested semantics.
+
+Strings, integers, UUIDs and custom identifiers remain native. No UUID defaults,
+universal string-key conversion or evidence-table requirement is imposed.
+`Memory<Id, EvidenceId, Content = String>` contains claim identity, provenance, position, authoritative content,
+kind, temporal metadata, application metadata and staleness. Search results add
+scores, support counts and conflict IDs, not backend scope or index fields.
+
+Stores own atomic publication, source validity, idempotency and completion,
+including empty extraction. Calling `ingest()` again may repeat provider work;
+publication retries return the previously committed IDs. The application owns
+job scheduling, authorization, leases, retention and retries. A scope is a data
+selection partition, not a lease or an authorization grant.
+
+Each claim has one evidence unit. That unit can be an immutable conversation
+segment containing multiple messages. The caller tracks its constituent
+messages and invalidates the segment when any required source changes.
+
+## First-class typed content
+
+`String` remains the default. Structured applications implement `MemoryContent`
+on their own Rust structs or enums (`serde` derives and Schemars 1.2 `JsonSchema`):
+
+```rust
+use std::borrow::Cow;
+use evimora::MemoryContent;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+struct Preference { subject: String, choice: String }
+
+impl MemoryContent for Preference {
+    const REVISION: &'static str = "preference.v1";
+    fn text(&self) -> Cow<'_, str> {
+        Cow::Owned(format!("{} prefers {}.", self.subject, self.choice))
+    }
+}
 ```
 
-The same key and content resumes or returns the existing result. Reusing the key
-with different content is rejected. Corrected content therefore uses a new,
-versioned key.
+Set `MemoryStore::Content = Preference`; the same `MemoryManager<S>` infers
+typed extraction, reconciliation, results, reranking and context. The payload
+is authoritative. `memory.text()` derives its default searchable representation.
+Bump `REVISION` whenever content semantics or rendering changes.
 
-Run reconciliation and deferred projection maintenance in an application-owned
-worker:
+Extractors receive a borrowed `request.contract`, including the complete Draft
+2020-12 response schema, and use `request.decode::<Preference>(&raw_json)?`.
+The manager independently validates typed provider output before embedding or
+publication. Invalid batches fail completely, without fallback or implicit retry.
+Schemas originate from Rust types; external schema references are rejected.
 
-```rust,ignore
-let completed = manager
-    .reconciler(user_id.to_string(), agent_id.to_string())?
-    .reconcile_pending(32)
-    .await?;
+For mixed prose and graph-shaped claims, use a tagged Rust enum. Run the
+[book example](examples/book.rs) to see payloads, provenance and application-side
+edge export:
 
-// Usually unnecessary; repairs a projection that exceeded the foreground cap.
-let rebuilt_claims = manager
-    .reconciler(user_id.to_string(), agent_id.to_string())?
-    .refresh_projection(250_000)
-    .await?;
+```sh
+cargo run --example book
+cargo bench --bench typed_content
 ```
 
-Claims remain available if reconciliation is delayed or fails. To deliberately
-run an ADD-only store, configure `ReconciliationMode::Disabled`; required mode is
-the default.
+Both use deterministic fixtures and constant vectors, not LLM extraction or
+semantic embeddings. Graph mention labels remain unresolved: Evimora adds no
+entity resolution, traversal, universal ontology or graph database.
 
-Retrieve concise current claims with lexical, vector, entity, and optional
-temporal channels:
+## Explicit reconciliation and retrieval
 
-```rust,ignore
-let memories = manager
-    .retriever(user_id.to_string(), agent_id.to_string())?
-    .search("What seating does the user prefer?")
-    .await?;
-```
+`ReconciliationStore` loads an operation-local snapshot of the selected new
+claims, bounded candidates and a native revision. Reconciliation classifies
+corroboration, conflict, supersession or independence, then conditionally
+replaces the selected claims' classifications atomically. Revision conflicts
+are returned to the caller without automatic retry.
 
-Use `search_with(SearchRequest)` for explicit entity keys, stale inclusion,
-candidate limits, minimum fused relevance, channel weights, and the RRF
-constant. Extracted entities may include bounded aliases, so explicit entity
-keys can match either the canonical key or a stored alias. Valid time and
-transaction time are independent:
+Automatic corroboration requires identical canonical serialized content, kind
+and temporal metadata. Identical rendered text is insufficient. String content
+uses exact equality, including casing and whitespace; approximate matching
+belongs to the configured reconciler.
 
-```rust,ignore
-let request = SearchRequest::new("Where did the user live?")?
-    .bitemporal(valid_at, known_at);
-let memories = manager
-    .retriever(user_key, agent_key)?
-    .search_with(request)
-    .await?;
-```
+`search_with(&scope, request)` controls current/history, valid time, recorded
+knowledge time, entity filters, channel weights and explicit reranking.
+Stores must reject unsupported semantics. Complete unresolved conflict groups
+can exceed the ordinary result limit.
 
-`as_of(valid_at)` answers with the current relation view at a historical valid
-time. `known_at(recorded_at)` excludes claims and relations recorded later.
-`history()` exposes all immutable versions. A deterministic query analyzer
-recognizes explicit ISO dates and simple relative terms; set the timeline
-explicitly when results must be reproducible.
+Deletion belongs in the application's source lifecycle. Invalidate dependent
+claims and repair their relationships and visibility atomically where possible;
+do not depend on an LLM call to remove deleted evidence from retrieval.
 
-Ordinary search embeds the query and may use the optional fast entity extractor,
-but never calls a memory extractor, reconciler, or reranker. Reranking is
-explicit and bounded:
-
-```rust,ignore
-let request = SearchRequest::new("What matters most to the user?")?
-    .rerank(40);
-let memories = manager
-    .retriever(user_key, agent_key)?
-    .search_with(request)
-    .await?;
-```
-
-Each reranked result retains its database fusion score and adds
-`rerank_score`. Provider calls occur after the database transaction has closed.
-Unresolved conflict counterparts are retained even when that extends the base
-result limit.
-
-## Assemble bounded model context
-
-Tracked search adds a UUIDv7 receipt without changing the returned result order
-or performing a telemetry write. Feed its ordinary structured results into the
-backend-neutral deterministic assembler:
+## Context and recall
 
 ```rust,ignore
 use evimora::context::{ContextAssembler, ContextOptions};
 
-let tracked = manager
-    .retriever(user_key, agent_key)?
-    .search_tracked("What matters to this user?")
-    .await?;
-
 let context = ContextAssembler::compact()
-    .assemble(&tracked.results, ContextOptions::default())?;
-
-model_request.system_context = context.rendered.clone();
+    .assemble(&results, ContextOptions::default())?;
 ```
 
-Defaults select at most eight claims within 8,000 Unicode scalar values and
-include evidence keys, temporal annotations, and corroboration support counts.
-Arbitrary extractor metadata is excluded. Unresolved conflict components are
-atomic: all sides are included together or the entire component is omitted.
-Claims are never shortened or silently truncated.
+Context assembly preserves whole claims and conflict groups within a character
+or tokenizer-backed budget. It renders native evidence IDs for provenance.
+Custom renderers and token counters are optional.
 
-Use `ContextBudget::Tokens` only after attaching a tokenizer compatible with
-the destination model through `with_token_counter`. Custom renderers receive
-structured `ContextGroup` values. The final document—including renderer
-prefixes, separators, and suffixes—is measured exactly. Renderer or tokenizer
-failure returns an error without partial text.
+Recall is separate from search: create `RecallReceipt<Scope, Id>` from ranked
+candidates, then `RecallBatch<Scope, Id, EvidenceId>` for retrieved, accepted,
+used, dismissed or corrected outcomes. Send its borrowed events to your sink.
+Telemetry does not itself modify claims or ranking.
 
-`AssembledContext` retains selected and omitted memory IDs and structured
-omission reasons. Assembly performs no database, embedding, entity, reranking,
-or generative call.
-
-## Record optional recall outcomes
-
-Register the optional tables in the application's reviewed migration:
+## Optional PostgreSQL store
 
 ```rust,ignore
-use evimora::postgres::{
-    MemoryRecallSchemaExt, MemorySchemaExt,
-};
+use evimora::postgres::{EvidenceSubmission, PostgresStore, memory_schema};
 
-let schema = mool::schema()
-    .with_memory(memory_profile)
-    .with_memory_recall()
-    .build()?;
+let schema = mool::schema().extend(memory_schema(profile.clone())).build()?;
+// Apply schema through your application's reviewed migration workflow.
+let store = PostgresStore::new(pool, profile);
+let evidence = store.accept(
+    &("user-42".to_owned(), "companion".to_owned()),
+    EvidenceSubmission::new("profile:42:v1", "The user prefers aisle seats.")?,
+).await?;
+// Supply this store to MemoryManager::builder(store), then ingest(&evidence).
 ```
 
-Configure a separate store. It starts no scheduler and is never invoked by
-retrieval:
+`memory_schema` declares tables, the vector extension, constraints, the profile
+and specialized indexes. PostgreSQL uses a `(String, String)` scope and
+backend-specific UUIDs. Its records and IDs live under `evimora::postgres`.
 
-```rust,ignore
-use chrono::Duration;
-use evimora::postgres::RecallStore;
+Use `memory.store()` to borrow its explicit `accept`, `get`, `mark_stale`,
+`delete` and bounded `refresh_projection` operations. Publication uses short
+atomic transactions, not provider-time locks. The completion marker and scope
+revision protect idempotency and reconciliation correctness.
 
-let recall_store = RecallStore::builder(pool.clone())
-    .retention(Duration::days(90))
-    .use_decay_half_life(Duration::days(30))
-    .retrieved_sampling(0.0)
-    .max_record_batch(1_024)
-    .build()
-    .await?;
-```
+The schema contract is version 4. `content JSONB` is authoritative; indexed
+`text` and vectors are derived projections. One content profile applies to each
+backend schema. For structured configurations use `profile.content::<T>()?`
+and `PostgresStore::<T>::new(pool, profile)`.
+Existing schemas require an [application-reviewed conversion](docs/postgres-v4.md)
+or recreation. No compatibility workflow or automatic upgrade exists.
+The only manager is `evimora::MemoryManager<S>`.
 
-Applications decide what really happened. Assembly itself does not report
-acceptance or use:
+With `recall-postgres`, add `memory_recall_schema()` and use `RecallStore`
+for explicit event recording, aggregation, pruning and statistics rebuilding.
+See the [PostgreSQL example](examples/postgres.rs).
 
-```rust,ignore
-use evimora::RecallBatch;
+## Optional local embeddings
 
-let recorder = recall_store.recorder(user_key, agent_key)?;
-let accepted = RecallBatch::accepted(
-    &tracked.receipt,
-    context.selected_memory_ids.iter().copied(),
-)?;
-let used = RecallBatch::used(
-    &tracked.receipt,
-    context.selected_memory_ids.iter().copied(),
-)?;
+The unpublished `evimora-fastembed` companion crate keeps ONNX runtime
+dependencies out of Evimora's empty default feature set. Its opt-in `ort`
+feature supplies quantized BGE-small-en-v1.5 document and query embeddings.
 
-// Queue this work outside request latency in the application.
-recorder.record_many(&[accepted, used]).await?;
-```
-
-`accepted` means explicitly selected; `used` means actually consumed.
-Non-reporting is not dismissal. `Corrected` requires the ID of separately
-accepted, same-scope corrective evidence and never mutates an existing claim or
-relation. Duplicate reports for the same receipt, memory, and event kind are
-ignored idempotently.
-
-Durable `Retrieved` events are disabled by default. To sample them, configure a
-probability and construct the batch through `recorder.retrieved(&receipt)`.
-Search tracing still records aggregate result counts when durable sampling is
-zero. No query, prompt, claim, or evidence text is stored in recall telemetry.
-
-Run bounded maintenance from an application-owned worker:
-
-```rust,ignore
-recall_store.aggregate_pending(5_000).await?;
-recall_store.prune_expired(10_000).await?;
-
-// Operational repair: rebuild one scope exactly from retained events.
-recall_store.rebuild_scope_stats(user_key, agent_key).await?;
-```
-
-A common cadence is to flush every 30 seconds or 5,000 queued events and run
-retention daily. The exact rebuild takes an exclusive recall-event table lock,
-so reserve it for an operational maintenance window. Telemetry outages affect
-only recorder and maintenance calls; search and context assembly continue
-normally. Recall statistics are analytics only and do not influence ranking in
-this release.
-
-Evidence lifecycle operations remain scope-bound:
-
-```rust,ignore
-let ingestor = manager.ingestor(user_key, agent_key)?;
-let evidence = ingestor.get("document:17:chunk:4:v2").await?;
-ingestor.retry("document:17:chunk:4:v2").await?;
-ingestor.mark_stale("document:17:chunk:4:v2").await?;
-ingestor.delete("document:17:chunk:4:v2").await?;
-```
-
-Staleness is one-way and immediately propagates to direct claims. Deletion is
-always explicit. Evimora does not accept preformed memories, parse chat messages,
-or split oversized documents; construct separately keyed evidence in the
-application.
-
-Concurrent submissions of the same scoped evidence key have one processing
-owner. Other callers receive a receipt whose `processing` value is
-`Processing`; they do not duplicate provider work. Processing and reconciliation
-leases, batch sizes, reconciliation candidates, and foreground projection work
-are bounded through `MemoryLimits`.
-
-Relation hydration is separately bounded by
-`MemoryLimits::max_retrieval_relation_edges`. Exceeding it returns
-`MemoryManagerError::RelationExpansionLimit` instead of a partial
-corroboration, supersession, or conflict view.
-
-See `examples/postgres.rs` for a complete provider and manager wiring
-example:
+For LLM access, applications implement `MemoryExtractor` using their chosen API
+client. Evimora does not bundle a local LLM runtime or model downloader.
 
 ```text
-cargo run -p evimora --example postgres --features postgres
+cargo run --release -p evimora-fastembed --features ort --example embedding_throughput
 ```
 
-Add `recall-postgres` to the feature list to run the detached recall-outcome
-flush as well.
+## Evaluate
+
+The unpublished `evaluations/memory` package provides checksum-pinned LoCoMo,
+LongMemEval, and BEAM adapters plus deterministic retrieval, HNSW, and recall
+telemetry runners. Downloaded data and generated reports are ignored by Git.
+
+```text
+evaluations/memory/scripts/fetch-datasets.sh evaluations/memory/data
+evaluations/memory/scripts/run-all.sh evaluations/memory/results 17
+scripts/test-postgres-matrix.sh
+```
+
+The built-in dataset baseline uses deterministic local chunking and feature
+hashing. It is an integration and evidence-retrieval measurement, not official
+answer-model accuracy.

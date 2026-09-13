@@ -31,7 +31,10 @@ pub enum EvaluationError {
     Json(#[from] serde_json::Error),
     /// Evimora rejected ingestion, reconciliation, or retrieval.
     #[error(" E memory operation failed: {0}")]
-    Memory(#[from] evimora::MemoryManagerError),
+    Memory(#[from] evimora::MemoryManagerError<evimora::postgres::PostgresStoreError>),
+    /// The optional PostgreSQL evidence store rejected an operation.
+    #[error(transparent)]
+    Store(#[from] evimora::postgres::PostgresStoreError),
     /// A core memory value or request was invalid.
     #[error("invalid memory evaluation value: {0}")]
     MemoryValue(#[from] evimora::MemoryError),

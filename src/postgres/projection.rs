@@ -1,7 +1,7 @@
 use mool as db;
 use uuid::Uuid;
 
-use super::repository::RepositoryError;
+use super::repository::PostgresStoreError;
 
 pub(super) async fn recompute_projection(
     session: &mut impl db::DbSession,
@@ -9,7 +9,7 @@ pub(super) async fn recompute_projection(
     agent_key: &str,
     seed_ids: &[Uuid],
     max_nodes: u32,
-) -> Result<bool, RepositoryError> {
+) -> Result<bool, PostgresStoreError> {
     let ids = relation_neighbourhood(
         session,
         user_key,
@@ -32,7 +32,7 @@ pub(super) async fn relation_neighbourhood(
     agent_key: &str,
     seed_ids: &[Uuid],
     limit: u32,
-) -> Result<Vec<Uuid>, RepositoryError> {
+) -> Result<Vec<Uuid>, PostgresStoreError> {
     if seed_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -59,7 +59,7 @@ pub(super) async fn relation_neighbourhood(
 pub(super) async fn recompute_projection_ids(
     session: &mut impl db::DbSession,
     memory_ids: &[Uuid],
-) -> Result<(), RepositoryError> {
+) -> Result<(), PostgresStoreError> {
     if memory_ids.is_empty() {
         return Ok(());
     }

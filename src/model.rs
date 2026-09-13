@@ -1,112 +1,19 @@
-use std::{fmt, str::FromStr};
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
-use uuid::Uuid;
-
-macro_rules! uuid_id {
-    ($name:ident, $description:literal) => {
-        #[doc = $description]
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-        )]
-        #[serde(transparent)]
-        pub struct $name(Uuid);
-
-        impl $name {
-            /// Creates a time-ordered UUIDv7 identifier.
-            pub fn new() -> Self {
-                Self(Uuid::now_v7())
-            }
-
-            /// Returns the underlying UUID.
-            pub const fn as_uuid(self) -> Uuid {
-                self.0
-            }
-        }
-
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(formatter)
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = uuid::Error;
-
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Uuid::parse_str(value).map(Self)
-            }
-        }
-
-        impl From<Uuid> for $name {
-            fn from(value: Uuid) -> Self {
-                Self(value)
-            }
-        }
-    };
-}
-
-uuid_id!(
-    EvidenceId,
-    "Internal identity of one immutable evidence item."
-);
-uuid_id!(MemoryId, "Internal identity of one immutable memory claim.");
-uuid_id!(
-    EntityId,
-    "Internal identity of one canonical scoped entity."
-);
-
-/// One immutable, normalized evidence item owned by Evimora.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Evidence {
-    /// Internal UUIDv7 identity.
-    pub id: EvidenceId,
-    /// Application scope owning the evidence.
-    pub user_key: String,
-    /// Agent scope owning the evidence.
-    pub agent_key: String,
-    /// Application-supplied idempotency and provenance key.
-    pub evidence_key: String,
-    /// Immutable normalized textual content.
-    pub content: String,
-    /// Application metadata that Evimora does not interpret.
-    pub metadata: JsonValue,
-    /// Time used to resolve relative temporal language.
-    pub observed_at: DateTime<Utc>,
-    /// Evidence acceptance time.
-    pub created_at: DateTime<Utc>,
-    /// Whether the source is excluded by default from retrieval.
-    pub stale: bool,
-    /// Current asynchronous processing state.
-    pub processing: ProcessingState,
-    /// Current asynchronous reconciliation state.
-    pub reconciliation: ReconciliationState,
-}
 
 /// One immutable, evidence-derived memory claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Memory {
-    /// Internal UUIDv7 identity.
-    pub id: MemoryId,
+pub struct Memory<Id, SourceId, Content = String> {
+    /// Store-native durable claim identity; the PostgreSQL default uses UUIDv7.
+    pub id: Id,
     /// Single evidence item from which the claim was derived.
-    pub evidence_id: EvidenceId,
-    /// Application scope owning the claim.
-    pub user_key: String,
-    /// Agent scope owning the claim.
-    pub agent_key: String,
+    pub evidence_id: SourceId,
     /// Stable position in the extractor output.
     pub position: u32,
-    /// Concise, independently understandable claim text.
-    pub text: String,
+    /// Authoritative claim payload; retrieval/context text is derived through `text()`.
+    pub content: Content,
     /// Semantic class selected by the extractor.
     pub kind: MemoryKind,
     /// Evidence-supported temporal interpretation.
@@ -115,25 +22,6 @@ pub struct Memory {
     pub metadata: JsonValue,
     /// Materialized source staleness.
     pub stale: bool,
-    /// Rebuildable hot-retrieval projection.
-    pub current_for_retrieval: bool,
-}
-
-/// One canonical entity mentioned by a memory claim.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Entity {
-    /// Internal UUIDv7 identity.
-    pub id: EntityId,
-    /// Stable extractor or application-compatible entity identity.
-    pub entity_key: String,
-    /// Entity class such as `person`, `organization`, or `product`.
-    pub kind: String,
-    /// Canonical display name.
-    pub canonical_name: String,
-    /// Alternate scoped keys or names recognized during entity retrieval.
-    pub aliases: Vec<String>,
-    /// Extractor metadata that Evimora does not interpret.
-    pub metadata: JsonValue,
 }
 
 /// Validated dense vector in the active embedding space.
@@ -164,7 +52,7 @@ impl Embedding {
 }
 
 /// Semantic memory-claim classes supported by the extraction contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
     /// Stable factual knowledge.
@@ -196,7 +84,9 @@ impl MemoryKind {
 }
 
 /// Precision attached to extractor-provided temporal values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TemporalPrecision {
     /// No reliable precision was present.
@@ -226,7 +116,9 @@ impl TemporalPrecision {
 }
 
 /// Temporal state of a claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TemporalState {
     /// No ongoing/completed interpretation is supported.
@@ -250,7 +142,7 @@ impl TemporalState {
 }
 
 /// Evidence-supported temporal interpretation of a claim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 pub struct TemporalMetadata {
     /// Inclusive start of validity.
     pub valid_from: Option<DateTime<Utc>>,
@@ -282,36 +174,6 @@ impl TemporalMetadata {
         }
         Ok(())
     }
-}
-
-/// Durable evidence processing status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessingState {
-    /// Accepted and awaiting extraction.
-    Pending,
-    /// A worker currently owns extraction.
-    Processing,
-    /// Claims are persisted and searchable.
-    Ready,
-    /// Processing failed safely and may be retried.
-    Failed,
-}
-
-/// Durable claim-reconciliation status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReconciliationState {
-    /// No claims require reconciliation.
-    NotRequired,
-    /// Claims await relation classification.
-    Pending,
-    /// A worker currently owns reconciliation.
-    Processing,
-    /// All accepted claims are reconciled for the recorded scope revision.
-    Ready,
-    /// Reconciliation failed safely and may be retried.
-    Failed,
 }
 
 /// Claim relationship created by asynchronous reconciliation.
@@ -504,11 +366,9 @@ impl SearchRequest {
 
 /// One fused result with provenance and relation annotations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SearchResult {
+pub struct SearchResult<Id, SourceId, Content = String> {
     /// Selected immutable memory claim.
-    pub memory: Memory,
-    /// Application evidence key without eagerly loaded evidence content.
-    pub evidence_key: String,
+    pub memory: Memory<Id, SourceId, Content>,
     /// Reciprocal-rank-fusion score.
     pub score: f64,
     /// Optional provider score when explicit reranking was used.
@@ -516,7 +376,7 @@ pub struct SearchResult {
     /// Number of non-stale corroborating claims collapsed into this result.
     pub support_count: u32,
     /// Conflicting claim identities that should be shown together.
-    pub conflicts: Vec<MemoryId>,
+    pub conflicts: Vec<Id>,
 }
 
 /// Limits applied before and after provider calls.
@@ -544,12 +404,6 @@ pub struct MemoryLimits {
     pub max_foreground_projection_nodes: u32,
     /// Maximum active relation edges expanded while hydrating one retrieval.
     pub max_retrieval_relation_edges: u32,
-    /// Expiring ownership duration for one evidence-processing attempt.
-    pub processing_lease_seconds: u32,
-    /// Expiring ownership duration for one reconciliation worker.
-    pub reconciliation_lease_seconds: u32,
-    /// Maximum pending evidence items accepted by one reconciliation call.
-    pub max_reconciliation_batch: u32,
 }
 
 impl Default for MemoryLimits {
@@ -566,9 +420,6 @@ impl Default for MemoryLimits {
             reconciliation_max_cosine_distance: 0.45,
             max_foreground_projection_nodes: 10_000,
             max_retrieval_relation_edges: 2_000,
-            processing_lease_seconds: 900,
-            reconciliation_lease_seconds: 900,
-            max_reconciliation_batch: 100,
         }
     }
 }
@@ -606,37 +457,4 @@ pub(crate) fn empty_metadata() -> JsonValue {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Verifies generated durable identifiers are UUIDv7 values.
-    #[test]
-    fn durable_identifiers_use_uuid_v7() {
-        assert_eq!(EvidenceId::new().as_uuid().get_version_num(), 7);
-        assert_eq!(MemoryId::new().as_uuid().get_version_num(), 7);
-    }
-
-    /// Verifies invalid temporal ranges cannot cross the provider boundary.
-    #[test]
-    fn temporal_ranges_must_advance() {
-        let now = Utc::now();
-        let temporal = TemporalMetadata {
-            valid_from: Some(now),
-            valid_until: Some(now),
-            ..Default::default()
-        };
-        assert!(matches!(
-            temporal.validate(),
-            Err(MemoryError::InvalidTemporalRange)
-        ));
-    }
-
-    /// Verifies non-finite embedding values are rejected before persistence.
-    #[test]
-    fn embeddings_require_finite_values() {
-        assert!(matches!(
-            Embedding::new(vec![f32::NAN]),
-            Err(MemoryError::NonFiniteEmbedding)
-        ));
-    }
-}
+mod tests;

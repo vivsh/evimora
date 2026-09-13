@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 
-use super::{MemoryId, SearchResult, TemporalMetadata, TemporalPrecision, TemporalState};
+use super::{SearchResult, TemporalMetadata, TemporalPrecision, TemporalState};
 
 /// Unit used to bound the complete rendered context document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +44,9 @@ pub enum ConflictPolicy {
 pub enum SourcePolicy {
     /// Do not render provenance identifiers.
     None,
-    /// Render only the application-supplied evidence key.
-    EvidenceKey,
-    /// Render the evidence key and immutable memory identifier.
+    /// Render only the native evidence identifier.
+    EvidenceId,
+    /// Render the native evidence and memory identifiers.
     EvidenceAndMemoryId,
 }
 
@@ -84,7 +84,7 @@ impl Default for ContextOptions {
             budget: ContextBudget::Characters(8_000),
             max_claims: 8,
             conflicts: ConflictPolicy::IncludeAll,
-            sources: SourcePolicy::EvidenceKey,
+            sources: SourcePolicy::EvidenceId,
             metadata: MetadataPolicy::None,
             include_temporal: true,
         }
@@ -93,14 +93,19 @@ impl Default for ContextOptions {
 
 /// One atomic selection unit passed to a [`ContextRenderer`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextGroup {
-    claims: Vec<SearchResult>,
+pub struct ContextGroup<Id, Source, Content = String> {
+    claims: Vec<SearchResult<Id, Source, Content>>,
     conflict: bool,
 }
 
-impl ContextGroup {
+impl<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+> ContextGroup<Id, Source, Content>
+{
     /// Borrows claims in their original retrieval order.
-    pub fn claims(&self) -> &[SearchResult] {
+    pub fn claims(&self) -> &[SearchResult<Id, Source, Content>] {
         &self.claims
     }
 
@@ -110,8 +115,11 @@ impl ContextGroup {
     }
 
     /// Returns immutable claim identifiers in retrieval order.
-    pub fn memory_ids(&self) -> Vec<MemoryId> {
-        self.claims.iter().map(|result| result.memory.id).collect()
+    pub fn memory_ids(&self) -> Vec<Id> {
+        self.claims
+            .iter()
+            .map(|result| result.memory.id.clone())
+            .collect()
     }
 }
 
@@ -128,26 +136,26 @@ pub enum ContextOmissionReason {
 
 /// Structured record of one atomically omitted group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextOmission {
+pub struct ContextOmission<Id> {
     /// Immutable identifiers omitted together.
-    pub memory_ids: Vec<MemoryId>,
+    pub memory_ids: Vec<Id>,
     /// Constraint or policy responsible for the omission.
     pub reason: ContextOmissionReason,
 }
 
 /// Successful deterministic context assembly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AssembledContext {
+pub struct AssembledContext<Id, Source, Content = String> {
     /// Complete groups selected in retrieval order.
-    pub groups: Vec<ContextGroup>,
+    pub groups: Vec<ContextGroup<Id, Source, Content>>,
     /// Rendered context document.
     pub rendered: String,
     /// Selected memory identifiers in retrieval order.
-    pub selected_memory_ids: Vec<MemoryId>,
+    pub selected_memory_ids: Vec<Id>,
     /// Omitted memory identifiers in retrieval order.
-    pub omitted_memory_ids: Vec<MemoryId>,
+    pub omitted_memory_ids: Vec<Id>,
     /// Atomic omissions with machine-readable reasons.
-    pub omissions: Vec<ContextOmission>,
+    pub omissions: Vec<ContextOmission<Id>>,
     /// Number of unresolved conflict components omitted for any reason.
     pub omitted_conflict_groups: usize,
     /// Exact character or token count of `rendered`.
@@ -163,11 +171,11 @@ pub trait TokenCounter: Send + Sync {
 }
 
 /// Pluggable deterministic representation of selected context groups.
-pub trait ContextRenderer: Send + Sync {
+pub trait ContextRenderer<Id, Source, Content = String>: Send + Sync {
     /// Renders one complete atomic group without truncating claim text.
     fn render_group(
         &self,
-        group: &ContextGroup,
+        group: &ContextGroup<Id, Source, Content>,
         options: &ContextOptions,
     ) -> Result<String, ContextError>;
 
@@ -180,18 +188,18 @@ pub trait ContextRenderer: Send + Sync {
 pub enum ContextError {
     /// Retrieval returned the same immutable claim more than once.
     #[error("retrieval contains duplicate memory {0}")]
-    DuplicateMemoryId(MemoryId),
+    DuplicateMemoryId(String),
     /// A result references a conflict counterpart absent from the supplied results.
     #[error("memory {memory_id} references missing conflict counterpart {conflict_id}")]
     IncompleteConflictGroup {
         /// Claim containing the invalid conflict annotation.
-        memory_id: MemoryId,
+        memory_id: String,
         /// Referenced claim missing from the supplied results.
-        conflict_id: MemoryId,
+        conflict_id: String,
     },
     /// A result incorrectly identifies itself as a conflict counterpart.
     #[error("memory {0} cannot conflict with itself")]
-    SelfConflict(MemoryId),
+    SelfConflict(String),
     /// A token budget was requested without a model-specific counter.
     #[error("token budgets require a configured token counter")]
     MissingTokenCounter,
@@ -215,12 +223,17 @@ pub enum ContextError {
 }
 
 /// Deterministic selector and renderer over already retrieved structured claims.
-pub struct ContextAssembler {
-    renderer: Box<dyn ContextRenderer>,
+pub struct ContextAssembler<Id, Source, Content = String> {
+    renderer: Box<dyn ContextRenderer<Id, Source, Content>>,
     token_counter: Option<Box<dyn TokenCounter>>,
 }
 
-impl ContextAssembler {
+impl<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+> ContextAssembler<Id, Source, Content>
+{
     /// Creates an assembler using the compact deterministic renderer.
     pub fn compact() -> Self {
         Self {
@@ -230,7 +243,10 @@ impl ContextAssembler {
     }
 
     /// Replaces the renderer while retaining deterministic group selection.
-    pub fn with_renderer(mut self, renderer: impl ContextRenderer + 'static) -> Self {
+    pub fn with_renderer(
+        mut self,
+        renderer: impl ContextRenderer<Id, Source, Content> + 'static,
+    ) -> Self {
         self.renderer = Box::new(renderer);
         self
     }
@@ -244,9 +260,9 @@ impl ContextAssembler {
     /// Assembles complete conflict-safe groups within the declared limits.
     pub fn assemble(
         &self,
-        results: &[SearchResult],
+        results: &[SearchResult<Id, Source, Content>],
         options: ContextOptions,
-    ) -> Result<AssembledContext, ContextError> {
+    ) -> Result<AssembledContext<Id, Source, Content>, ContextError> {
         self.require_budget_support(options.budget)?;
         let groups = build_groups(results)?;
         let rendered_groups = self.render_groups(&groups, &options)?;
@@ -264,7 +280,7 @@ impl ContextAssembler {
 
     fn render_groups(
         &self,
-        groups: &[ContextGroup],
+        groups: &[ContextGroup<Id, Source, Content>],
         options: &ContextOptions,
     ) -> Result<Vec<String>, ContextError> {
         groups
@@ -276,11 +292,18 @@ impl ContextAssembler {
     /// Applies policy, claim, and complete-document limits in retrieval order.
     fn select_groups(
         &self,
-        groups: Vec<ContextGroup>,
+        groups: Vec<ContextGroup<Id, Source, Content>>,
         rendered_groups: Vec<String>,
         options: &ContextOptions,
-    ) -> Result<Selection, ContextError> {
-        let mut selection = Selection::default();
+    ) -> Result<Selection<Id, Source, Content>, ContextError> {
+        let mut selection = Selection {
+            groups: Vec::new(),
+            rendered_groups: Vec::new(),
+            omitted_memory_ids: Vec::new(),
+            omissions: Vec::new(),
+            omitted_conflict_groups: 0,
+            claim_count: 0,
+        };
         for (group, rendered_group) in groups.into_iter().zip(rendered_groups) {
             let reason = self.omission_reason(&selection, &group, &rendered_group, options)?;
             if let Some(reason) = reason {
@@ -295,8 +318,8 @@ impl ContextAssembler {
     /// Chooses the first policy or bound that excludes an otherwise valid group.
     fn omission_reason(
         &self,
-        selection: &Selection,
-        group: &ContextGroup,
+        selection: &Selection<Id, Source, Content>,
+        group: &ContextGroup<Id, Source, Content>,
         rendered_group: &str,
         options: &ContextOptions,
     ) -> Result<Option<ContextOmissionReason>, ContextError> {
@@ -314,9 +337,9 @@ impl ContextAssembler {
     /// Produces and remeasures the complete document before exposing any result.
     fn finish(
         &self,
-        selection: Selection,
+        selection: Selection<Id, Source, Content>,
         budget: ContextBudget,
-    ) -> Result<AssembledContext, ContextError> {
+    ) -> Result<AssembledContext<Id, Source, Content>, ContextError> {
         let rendered = self.renderer.render_document(&selection.rendered_groups)?;
         let budget_used = self.measure(&rendered, budget)?;
         if budget_used > budget.limit() {
@@ -335,44 +358,57 @@ impl ContextAssembler {
                 .token_counter
                 .as_ref()
                 .ok_or(ContextError::MissingTokenCounter)?
-                .count_tokens(text),
+                .count_tokens(text)
+                .map_err(|error| match error {
+                    ContextError::TokenCounter(message) => ContextError::TokenCounter(message),
+                    other => ContextError::TokenCounter(other.to_string()),
+                }),
         }
     }
 }
 
-impl Default for ContextAssembler {
+impl<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+> Default for ContextAssembler<Id, Source, Content>
+{
     fn default() -> Self {
         Self::compact()
     }
 }
 
-#[derive(Default)]
-struct Selection {
-    groups: Vec<ContextGroup>,
+struct Selection<Id, Source, Content> {
+    groups: Vec<ContextGroup<Id, Source, Content>>,
     rendered_groups: Vec<String>,
-    omitted_memory_ids: Vec<MemoryId>,
-    omissions: Vec<ContextOmission>,
+    omitted_memory_ids: Vec<Id>,
+    omissions: Vec<ContextOmission<Id>>,
     omitted_conflict_groups: usize,
     claim_count: usize,
 }
 
-impl Selection {
-    fn include(&mut self, group: ContextGroup, rendered: String) {
+impl<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+> Selection<Id, Source, Content>
+{
+    fn include(&mut self, group: ContextGroup<Id, Source, Content>, rendered: String) {
         self.claim_count += group.claims().len();
         self.groups.push(group);
         self.rendered_groups.push(rendered);
     }
 
-    fn omit(&mut self, group: ContextGroup, reason: ContextOmissionReason) {
+    fn omit(&mut self, group: ContextGroup<Id, Source, Content>, reason: ContextOmissionReason) {
         let memory_ids = group.memory_ids();
         self.omitted_conflict_groups += usize::from(group.is_conflict());
-        self.omitted_memory_ids.extend(memory_ids.iter().copied());
+        self.omitted_memory_ids.extend(memory_ids.iter().cloned());
         self.omissions.push(ContextOmission { memory_ids, reason });
     }
 
     fn document_with(
         &self,
-        renderer: &dyn ContextRenderer,
+        renderer: &dyn ContextRenderer<Id, Source, Content>,
         rendered_group: &str,
     ) -> Result<String, ContextError> {
         let mut groups = self.rendered_groups.clone();
@@ -381,7 +417,11 @@ impl Selection {
     }
 
     /// Converts internal selection state into the stable public result shape.
-    fn into_context(self, rendered: String, budget_used: usize) -> AssembledContext {
+    fn into_context(
+        self,
+        rendered: String,
+        budget_used: usize,
+    ) -> AssembledContext<Id, Source, Content> {
         let selected_memory_ids = self
             .groups
             .iter()
@@ -401,7 +441,13 @@ impl Selection {
 }
 
 /// Validates result identities and constructs conflict-connected atomic groups.
-fn build_groups(results: &[SearchResult]) -> Result<Vec<ContextGroup>, ContextError> {
+fn build_groups<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
+    results: &[SearchResult<Id, Source, Content>],
+) -> Result<Vec<ContextGroup<Id, Source, Content>>, ContextError> {
     let positions = result_positions(results)?;
     let adjacency = conflict_adjacency(results, &positions)?;
     let mut visited = vec![false; results.len()];
@@ -414,20 +460,35 @@ fn build_groups(results: &[SearchResult]) -> Result<Vec<ContextGroup>, ContextEr
     Ok(groups)
 }
 
-fn result_positions(results: &[SearchResult]) -> Result<BTreeMap<MemoryId, usize>, ContextError> {
+fn result_positions<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
+    results: &[SearchResult<Id, Source, Content>],
+) -> Result<BTreeMap<Id, usize>, ContextError> {
     let mut positions = BTreeMap::new();
     for (position, result) in results.iter().enumerate() {
-        if positions.insert(result.memory.id, position).is_some() {
-            return Err(ContextError::DuplicateMemoryId(result.memory.id));
+        if positions
+            .insert(result.memory.id.clone(), position)
+            .is_some()
+        {
+            return Err(ContextError::DuplicateMemoryId(
+                result.memory.id.to_string(),
+            ));
         }
     }
     Ok(positions)
 }
 
 /// Builds a deduplicated undirected conflict graph over validated results.
-fn conflict_adjacency(
-    results: &[SearchResult],
-    positions: &BTreeMap<MemoryId, usize>,
+fn conflict_adjacency<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
+    results: &[SearchResult<Id, Source, Content>],
+    positions: &BTreeMap<Id, usize>,
 ) -> Result<Vec<Vec<usize>>, ContextError> {
     let mut adjacency = vec![Vec::new(); results.len()];
     for (position, result) in results.iter().enumerate() {
@@ -441,23 +502,27 @@ fn conflict_adjacency(
 }
 
 /// Adds undirected edges while rejecting incomplete or self-referential annotations.
-fn add_conflict_edges(
+fn add_conflict_edges<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
     position: usize,
-    result: &SearchResult,
-    positions: &BTreeMap<MemoryId, usize>,
+    result: &SearchResult<Id, Source, Content>,
+    positions: &BTreeMap<Id, usize>,
     adjacency: &mut [Vec<usize>],
 ) -> Result<(), ContextError> {
     for conflict_id in &result.conflicts {
         if *conflict_id == result.memory.id {
-            return Err(ContextError::SelfConflict(result.memory.id));
+            return Err(ContextError::SelfConflict(result.memory.id.to_string()));
         }
         let counterpart =
             positions
                 .get(conflict_id)
                 .copied()
                 .ok_or(ContextError::IncompleteConflictGroup {
-                    memory_id: result.memory.id,
-                    conflict_id: *conflict_id,
+                    memory_id: result.memory.id.to_string(),
+                    conflict_id: conflict_id.to_string(),
                 })?;
         adjacency[position].push(counterpart);
         adjacency[counterpart].push(position);
@@ -466,12 +531,16 @@ fn add_conflict_edges(
 }
 
 /// Traverses one conflict component and restores retrieval order within the group.
-fn build_component(
-    results: &[SearchResult],
+fn build_component<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
+    results: &[SearchResult<Id, Source, Content>],
     adjacency: &[Vec<usize>],
     visited: &mut [bool],
     start: usize,
-) -> ContextGroup {
+) -> ContextGroup<Id, Source, Content> {
     let mut queue = VecDeque::from([start]);
     let mut positions = Vec::new();
     visited[start] = true;
@@ -496,10 +565,15 @@ fn build_component(
 
 struct CompactRenderer;
 
-impl ContextRenderer for CompactRenderer {
+impl<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+> ContextRenderer<Id, Source, Content> for CompactRenderer
+{
     fn render_group(
         &self,
-        group: &ContextGroup,
+        group: &ContextGroup<Id, Source, Content>,
         options: &ContextOptions,
     ) -> Result<String, ContextError> {
         let mut lines = Vec::with_capacity(group.claims().len() + 1);
@@ -518,7 +592,14 @@ impl ContextRenderer for CompactRenderer {
 }
 
 /// Renders one complete immutable claim with only explicitly selected annotations.
-fn render_claim(result: &SearchResult, options: &ContextOptions) -> Result<String, ContextError> {
+fn render_claim<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
+    result: &SearchResult<Id, Source, Content>,
+    options: &ContextOptions,
+) -> Result<String, ContextError> {
     let mut annotations = source_annotations(result, options.sources);
     annotations.push(format!("support={}", result.support_count));
     if options.include_temporal {
@@ -531,18 +612,25 @@ fn render_claim(result: &SearchResult, options: &ContextOptions) -> Result<Strin
     }
     Ok(format!(
         "- {} [{}]",
-        result.memory.text,
+        result.memory.text(),
         annotations.join("; ")
     ))
 }
 
-fn source_annotations(result: &SearchResult, policy: SourcePolicy) -> Vec<String> {
+fn source_annotations<
+    Id: Clone + Ord + std::fmt::Display,
+    Source: Clone + std::fmt::Display,
+    Content: crate::MemoryContent,
+>(
+    result: &SearchResult<Id, Source, Content>,
+    policy: SourcePolicy,
+) -> Vec<String> {
     match policy {
         SourcePolicy::None => Vec::new(),
-        SourcePolicy::EvidenceKey => vec![format!("evidence={}", result.evidence_key)],
+        SourcePolicy::EvidenceId => vec![format!("evidence={}", result.memory.evidence_id)],
         SourcePolicy::EvidenceAndMemoryId => vec![
-            format!("evidence={}", result.evidence_key),
-            format!("memory={}", result.memory.id),
+            format!("evidence={}", result.memory.evidence_id),
+            format!("memory={}", result.memory.id.clone()),
         ],
     }
 }

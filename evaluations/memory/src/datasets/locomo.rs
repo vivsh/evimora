@@ -54,6 +54,7 @@ pub(super) fn normalize(
     Ok(EvaluationDataset {
         kind: DatasetKind::LoCoMo,
         revision: LOCOMO_REVISION.to_owned(),
+        variant: "locomo10".to_owned(),
         source_sha256: checksum,
         granularity,
         normalization_warnings: warnings,

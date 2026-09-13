@@ -3,8 +3,10 @@ name = "evimora-eval"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Reproducible LoCoMo, LongMemEval, and pgvector recall evaluation for Evimora"
+description = "Reproducible LoCoMo, LongMemEval, BEAM, and pgvector evaluation for Evimora"
 license = "MIT OR Apache-2.0"
+
+[workspace]
 
 [dependencies]
 argh = "0.1"

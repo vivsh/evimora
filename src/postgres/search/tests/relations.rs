@@ -1,8 +1,9 @@
-use super::*;
+use super::super::*;
 
 /// Creates a minimal non-stale row for relation-resolution tests.
 fn memory_row(id: Uuid) -> MemoryRow {
     MemoryRow {
+        content: serde_json::json!("fixture"),
         id,
         user_key: "user".to_owned(),
         agent_key: "agent".to_owned(),
