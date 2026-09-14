@@ -25,9 +25,9 @@ impl MemoryExtractor<Property> for Extractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<Property>>, ProviderError> {
+    ) -> Result<evimora::Extraction<Property>, ProviderError> {
         request
-            .decode(&request.evidence)
+            .decode(request.evidences[0].content)
             .map_err(|e| ProviderError::new("fixture", e.to_string(), false))
     }
 }
@@ -80,7 +80,7 @@ async fn source(
     key: &str,
     value: i64,
 ) -> StoredEvidence {
-    let json = serde_json::json!({"memories":[{"content":{"subject":"water","value":value},"kind":"fact"}]}).to_string();
+    let json = serde_json::json!({"memories":[{"evidence_index":0,"content":{"subject":"water","value":value},"kind":"fact"}]}).to_string();
     manager
         .store()
         .accept(
@@ -101,7 +101,7 @@ async fn typed_jsonb_reconciliation_and_deletion() {
     let first = source(&manager, "page:1", 1).await;
     let second = source(&manager, "page:2", 2).await;
     manager.ingest(&first).await.unwrap();
-    let ids = manager.ingest(&second).await.unwrap();
+    let ids = manager.ingest(&second).await.unwrap().memory_ids;
     manager.reconcile(&scope, &ids).await.unwrap();
     let mut request = SearchRequest::new("water").unwrap();
     request.limit = 1;
@@ -149,7 +149,7 @@ async fn typed_publication_rollback_and_retry() {
     assert!(
         manager
             .store()
-            .publish(&evidence, &[valid, invalid])
+            .publish(std::slice::from_ref(&evidence), &[valid, invalid])
             .await
             .is_err()
     );
@@ -170,7 +170,7 @@ async fn typed_publication_rollback_and_retry() {
             .processed_at
             .is_none()
     );
-    let ids = manager.ingest(&evidence).await.unwrap();
+    let ids = manager.ingest(&evidence).await.unwrap().memory_ids;
     assert_eq!(ids.len(), 1);
     execute_sql(&pool, &format!("DROP SCHEMA {schema} CASCADE")).await;
 }
@@ -178,6 +178,7 @@ async fn typed_publication_rollback_and_retry() {
 /// Builds an operation-local payload with a caller-selected vector for rollback tests.
 fn prepared(vector: Vec<f32>) -> PreparedMemory<Property> {
     let claim = ExtractedMemory {
+        evidence_index: 0,
         content: Property {
             subject: "water".into(),
             value: 1,
@@ -242,7 +243,7 @@ async fn typed_reconciliation_revision_fence() {
     let manager = manager(&pool).await;
     let scope = ("book".into(), "reader".into());
     let evidence = source(&manager, "page:1", 1).await;
-    let ids = manager.ingest(&evidence).await.unwrap();
+    let ids = manager.ingest(&evidence).await.unwrap().memory_ids;
     let snapshot = manager
         .store()
         .load_reconciliation(&scope, &ids, &MemoryLimits::default())

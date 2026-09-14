@@ -42,16 +42,48 @@ impl<Id: Clone + Ord + Debug + Send + Sync, C: MemoryContent> MemoryStore for Ch
     ) -> Result<(), TestError> {
         Ok(())
     }
+    async fn load_ingestions(
+        &self,
+        evidences: &[Message<Id>],
+    ) -> Result<Vec<Option<Vec<Id>>>, TestError> {
+        if evidences
+            .iter()
+            .map(|e| &e.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != evidences.len()
+        {
+            return Err(TestError);
+        }
+        let rows = self.rows.lock().map_err(|_| TestError)?;
+        Ok(evidences
+            .iter()
+            .map(|e| {
+                rows.get(&e.id)
+                    .map(|claims| claims.iter().map(|_| e.id.clone()).collect())
+            })
+            .collect())
+    }
     async fn publish(
         &self,
-        evidence: &Message<Id>,
+        evidences: &[Message<Id>],
         memories: &[PreparedMemory<C>],
-    ) -> Result<Vec<Id>, TestError> {
+    ) -> Result<Vec<Vec<Id>>, TestError> {
         let mut rows = self.rows.lock().map_err(|_| TestError)?;
-        let committed = rows
-            .entry(evidence.id.clone())
-            .or_insert_with(|| memories.to_vec());
-        Ok(committed.iter().map(|_| evidence.id.clone()).collect())
+        Ok(evidences
+            .iter()
+            .enumerate()
+            .map(|(index, evidence)| {
+                let committed = rows.entry(evidence.id.clone()).or_insert_with(|| {
+                    memories
+                        .iter()
+                        .filter(|m| m.claim.evidence_index == index)
+                        .cloned()
+                        .collect()
+                });
+                committed.iter().map(|_| evidence.id.clone()).collect()
+            })
+            .collect())
     }
     async fn search(
         &self,
@@ -92,17 +124,24 @@ impl MemoryExtractor for Extractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        if request.evidence == "empty" {
-            return Ok(Vec::new());
+    ) -> Result<crate::Extraction, ProviderError> {
+        if request.evidences[0].content == "empty" {
+            return Ok(crate::Extraction {
+                memories: Vec::new(),
+                summary: None,
+            });
         }
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(Vec::new()),
-            kind: MemoryKind::Fact,
-            temporal: TemporalMetadata::default(),
-            metadata: serde_json::json!({}),
-        }])
+        Ok(crate::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(Vec::new()),
+                kind: MemoryKind::Fact,
+                temporal: TemporalMetadata::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 

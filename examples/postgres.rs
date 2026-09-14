@@ -4,8 +4,10 @@ use async_trait::async_trait;
 #[cfg(feature = "recall-postgres")]
 use evimora::context::AssembledContext;
 use evimora::context::{ContextAssembler, ContextError, ContextOptions};
+#[cfg(feature = "recall-postgres")]
+use evimora::postgres::EvidenceId;
 use evimora::postgres::{
-    EvidenceId, EvidenceSubmission, MemoryId, MemoryProfile, PostgresStore, PostgresStoreError,
+    EvidenceSubmission, MemoryId, MemoryProfile, PostgresStore, PostgresStoreError,
 };
 #[cfg(feature = "recall-postgres")]
 use evimora::postgres::{RecallStore, RecallStoreError};
@@ -51,14 +53,18 @@ impl MemoryExtractor for Extractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(Vec::new()),
-            kind: MemoryKind::Fact,
-            temporal: TemporalMetadata::default(),
-            metadata: serde_json::json!({}),
-        }])
+    ) -> Result<evimora::Extraction, ProviderError> {
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(Vec::new()),
+                kind: MemoryKind::Fact,
+                temporal: TemporalMetadata::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -132,7 +138,7 @@ async fn main() -> Result<(), ExampleError> {
             EvidenceSubmission::new("profile:42:v1", "The user prefers aisle seats.")?,
         )
         .await?;
-    let ids = manager.ingest(&evidence).await?;
+    let ids = manager.ingest(&evidence).await?.memory_ids;
     manager.reconcile(&scope, &ids).await?;
     let results = manager
         .search(&scope, "What seating does the user prefer?")

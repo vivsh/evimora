@@ -1,14 +1,7 @@
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
 
-use crate::{ContentError, ExtractedMemory, MemoryContent, MemoryLimits};
-
-/// Complete wire envelope; String remains a genuine content schema, not an escape hatch.
-#[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Output<C> {
-    pub memories: Vec<ExtractedMemory<C>>,
-}
+use crate::{ContentError, Extraction, MemoryContent, MemoryLimits};
 
 pub(super) fn generate<T: JsonSchema>() -> Value {
     SchemaSettings::draft2020_12()
@@ -19,8 +12,8 @@ pub(super) fn generate<T: JsonSchema>() -> Value {
 
 /// Applies extraction bounds to envelope/common annotations, never the content fingerprint.
 pub(super) fn output<C: MemoryContent>(limits: &MemoryLimits) -> Result<Value, ContentError> {
-    let mut schema = generate::<Output<C>>();
-    schema["properties"]["memories"]["maxItems"] = json!(limits.max_memories_per_evidence);
+    let mut schema = generate::<Extraction<C>>();
+    schema["properties"]["memories"]["maxItems"] = json!(limits.max_memories_per_ingestion);
     schema["x-evimora-max-content-bytes"] = json!(limits.max_memory_bytes);
     let claim_ref = schema
         .pointer("/properties/memories/items/$ref")

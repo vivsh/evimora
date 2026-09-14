@@ -5,7 +5,7 @@ use evimora::*;
 use std::sync::Mutex;
 
 /// Immutable application source, with native integer identity.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Page {
     /// Book-local page identity.
     pub id: i64,
@@ -72,20 +72,31 @@ impl<C: MemoryContent> MemoryStore for FixtureStore<C> {
         }
         Ok(())
     }
+    async fn load_ingestions(
+        &self,
+        sources: &[Page],
+    ) -> Result<Vec<Option<Vec<usize>>>, FixtureError> {
+        if sources != std::slice::from_ref(&self.page) {
+            return Err(FixtureError::Source);
+        }
+        let memories = self.memories.lock().map_err(|_| FixtureError::Lock)?;
+        Ok(vec![
+            memories.as_ref().map(|claims| (0..claims.len()).collect()),
+        ])
+    }
     async fn publish(
         &self,
-        source: &Page,
+        sources: &[Page],
         claims: &[PreparedMemory<C>],
-    ) -> Result<Vec<usize>, FixtureError> {
-        if source.id != self.page.id
-            || source.text != self.page.text
-            || source.observed_at != self.page.observed_at
+    ) -> Result<Vec<Vec<usize>>, FixtureError> {
+        if sources != std::slice::from_ref(&self.page)
+            || claims.iter().any(|c| c.claim.evidence_index != 0)
         {
             return Err(FixtureError::Source);
         }
         let mut memories = self.memories.lock().map_err(|_| FixtureError::Lock)?;
         let committed = memories.get_or_insert_with(|| claims.to_vec());
-        Ok((0..committed.len()).collect())
+        Ok(vec![(0..committed.len()).collect()])
     }
     async fn search(
         &self,
@@ -152,7 +163,7 @@ impl<C: MemoryContent> MemoryExtractor<C> for FixtureExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<C>>, ProviderError> {
+    ) -> Result<evimora::Extraction<C>, ProviderError> {
         request
             .decode(self.0)
             .map_err(|e| ProviderError::new("fixture_decode", e.to_string(), false))

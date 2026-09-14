@@ -1,4 +1,5 @@
 pub(crate) mod contract;
+mod operation;
 pub(crate) mod profile;
 mod schema;
 mod views;

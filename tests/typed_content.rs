@@ -98,16 +98,35 @@ impl<Id: Clone + Debug + Ord + Send + Sync, C: MemoryContent> MemoryStore for St
             Err(StoreError)
         }
     }
+    async fn load_ingestions(
+        &self,
+        sources: &[Source<Id>],
+    ) -> Result<Vec<Option<Vec<usize>>>, StoreError> {
+        if sources.len() != 1 {
+            return Err(StoreError);
+        }
+        let rows = self.rows.lock().map_err(|_| StoreError)?;
+        Ok(vec![
+            rows.get(&sources[0].id)
+                .map(|claims| (0..claims.len()).collect()),
+        ])
+    }
     async fn publish(
         &self,
-        source: &Source<Id>,
+        sources: &[Source<Id>],
         claims: &[PreparedMemory<C>],
-    ) -> Result<Vec<usize>, StoreError> {
+    ) -> Result<Vec<Vec<usize>>, StoreError> {
+        let [source] = sources else {
+            return Err(StoreError);
+        };
+        if claims.iter().any(|c| c.claim.evidence_index != 0) {
+            return Err(StoreError);
+        }
         let mut rows = self.rows.lock().map_err(|_| StoreError)?;
         let committed = rows
             .entry(source.id.clone())
             .or_insert_with(|| claims.to_vec());
-        Ok((0..committed.len()).collect())
+        Ok(vec![(0..committed.len()).collect()])
     }
     async fn search(
         &self,
@@ -153,9 +172,9 @@ impl<C: MemoryContent> MemoryExtractor<C> for Extractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<C>>, ProviderError> {
+    ) -> Result<evimora::Extraction<C>, ProviderError> {
         request
-            .decode(&request.evidence)
+            .decode(request.evidences[0].content)
             .map_err(|e| ProviderError::new("invalid_output", e.to_string(), false))
     }
 }
@@ -191,6 +210,7 @@ where
         .iter()
         .cloned()
         .map(|content| ExtractedMemory {
+            evidence_index: 0,
             content,
             kind: MemoryKind::Fact,
             entities: Some(vec![]),
@@ -211,7 +231,7 @@ where
     .build()
     .await
     .expect("manager");
-    let ids = manager.ingest(&source).await.expect("ingest");
+    let ids = manager.ingest(&source).await.expect("ingest").memory_ids;
     assert_eq!(ids.len(), values.len());
     let found = manager.search(&id, "book").await.expect("search");
     assert_eq!(
@@ -272,23 +292,27 @@ fn schema_validation_and_profiles() {
         contract.schema()["$schema"],
         "https://json-schema.org/draft/2020-12/schema"
     );
-    assert!(contract.decode::<String>(r#"{"memories":[]}"#).is_err());
+    assert!(
+        contract
+            .decode::<String>(r#"{"memories":[]}"#, &[0], None)
+            .is_err()
+    );
     assert!(
         contract
             .decode::<Property>(
-                r#"{"memories":[{"content":{"subject":"","value":1},"kind":"fact"}]}"#
-            )
+                r#"{"memories":[{"evidence_index":0,"content":{"subject":"","value":1},"kind":"fact"}]}"#, &[0], None)
             .is_err()
     );
-    assert!(contract.decode::<Property>("not json").is_err());
+    assert!(contract.decode::<Property>("not json", &[0], None).is_err());
     assert!(
         contract
-            .decode::<Property>(r#"{"memories":[]}"#)
+            .decode::<Property>(r#"{"memories":[]}"#, &[0], None)
             .expect("empty")
+            .memories
             .is_empty()
     );
     let limits = MemoryLimits {
-        max_memories_per_evidence: 2,
+        max_memories_per_ingestion: 2,
         ..MemoryLimits::default()
     };
     assert_eq!(
@@ -308,8 +332,9 @@ impl MemoryExtractor<Property> for InvalidExtractor {
     async fn extract(
         &self,
         _: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<Property>>, ProviderError> {
+    ) -> Result<evimora::Extraction<Property>, ProviderError> {
         let invalid = ExtractedMemory {
+            evidence_index: 0,
             content: Property {
                 subject: "".into(),
                 value: 1,
@@ -321,7 +346,10 @@ impl MemoryExtractor<Property> for InvalidExtractor {
         };
         let mut valid = invalid.clone();
         valid.content.subject = "water".into();
-        Ok(vec![valid, invalid])
+        Ok(evimora::Extraction {
+            memories: vec![valid, invalid],
+            summary: None,
+        })
     }
 }
 struct CountingEmbedder(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -374,20 +402,22 @@ fn serialized_content_bytes_and_variants_are_checked() {
     };
     let contract = ExtractionContract::new::<String>(&limits).unwrap();
     assert!(matches!(
-        contract.decode::<String>(r#"{"memories":[{"content":"éééé","kind":"fact"}]}"#),
+        contract.decode::<String>(
+            r#"{"memories":[{"evidence_index":0,"content":"éééé","kind":"fact"}]}"#,
+            &[0],
+            None
+        ),
         Err(ContentError::SizeLimit)
     ));
     let book = ExtractionContract::new::<BookMemory>(&MemoryLimits::default()).unwrap();
     assert!(
         book.decode::<BookMemory>(
-            r#"{"memories":[{"content":{"type":"Unknown","value":{}},"kind":"fact"}]}"#
-        )
+            r#"{"memories":[{"evidence_index":0,"content":{"type":"Unknown","value":{}},"kind":"fact"}]}"#, &[0], None)
         .is_err()
     );
     assert!(
         book.decode::<BookMemory>(
-            r#"{"memories":[{"content":{"type":"IsA","value":{"subject":"water"}},"kind":"fact"}]}"#
-        )
+            r#"{"memories":[{"evidence_index":0,"content":{"type":"IsA","value":{"subject":"water"}},"kind":"fact"}]}"#, &[0], None)
         .is_err()
     );
 }
@@ -427,8 +457,8 @@ async fn typed_conflicts_reranking_context_and_tracking() {
         .unwrap();
     let scope = "page:7".to_string();
     let json = serde_json::json!({"memories":[
-        {"content":{"type":"IsA","value":{"subject":"Water","class":"compound"}},"kind":"fact"},
-        {"content":{"type":"Text","value":"The book calls water an element."},"kind":"fact"}
+        {"evidence_index":0,"content":{"type":"IsA","value":{"subject":"Water","class":"compound"}},"kind":"fact"},
+        {"evidence_index":0,"content":{"type":"Text","value":"The book calls water an element."},"kind":"fact"}
     ]})
     .to_string();
     manager
@@ -527,7 +557,7 @@ async fn oversized_rendering_fails_before_embedding() {
         .unwrap();
     let source = Source {
         id: 1,
-        json: r#"{"memories":[{"content":"abc","kind":"fact"}]}"#.into(),
+        json: r#"{"memories":[{"evidence_index":0,"content":"abc","kind":"fact"}]}"#.into(),
     };
     assert!(matches!(
         manager.ingest(&source).await,
@@ -541,7 +571,7 @@ async fn oversized_rendering_fails_before_embedding() {
 #[test]
 fn envelope_annotation_limits() {
     let limits = MemoryLimits {
-        max_memories_per_evidence: 1,
+        max_memories_per_ingestion: 1,
         max_entities_per_memory: 1,
         max_aliases_per_entity: 0,
         ..Default::default()
@@ -549,16 +579,22 @@ fn envelope_annotation_limits() {
     let contract = ExtractionContract::new::<BookMemory>(&limits).unwrap();
     let content = serde_json::json!({"type":"Text","value":"A claim"});
     let entity = serde_json::json!({"entity_key":"water","kind":"substance","canonical_name":"water","aliases":[]});
-    let claim = serde_json::json!({"content":content,"kind":"fact","entities":[entity.clone()]});
+    let claim = serde_json::json!({"evidence_index":0,"content":content,"kind":"fact","entities":[entity.clone()]});
     assert!(
         contract
-            .decode::<BookMemory>(&serde_json::json!({"memories":[claim.clone()]}).to_string())
+            .decode::<BookMemory>(
+                &serde_json::json!({"memories":[claim.clone()]}).to_string(),
+                &[0],
+                None
+            )
             .is_ok()
     );
     assert!(
         contract
             .decode::<BookMemory>(
-                &serde_json::json!({"memories":[claim.clone(),claim.clone()]}).to_string()
+                &serde_json::json!({"memories":[claim.clone(),claim.clone()]}).to_string(),
+                &[0],
+                None
             )
             .is_err()
     );
@@ -566,13 +602,21 @@ fn envelope_annotation_limits() {
     excessive["entities"] = serde_json::json!([entity.clone(), entity]);
     assert!(
         contract
-            .decode::<BookMemory>(&serde_json::json!({"memories":[excessive.clone()]}).to_string())
+            .decode::<BookMemory>(
+                &serde_json::json!({"memories":[excessive.clone()]}).to_string(),
+                &[0],
+                None
+            )
             .is_err()
     );
     excessive["entities"] = serde_json::json!([{"entity_key":"water","kind":"substance","canonical_name":"water","aliases":["aqua"]}]);
     assert!(
         contract
-            .decode::<BookMemory>(&serde_json::json!({"memories":[excessive]}).to_string())
+            .decode::<BookMemory>(
+                &serde_json::json!({"memories":[excessive]}).to_string(),
+                &[0],
+                None
+            )
             .is_err()
     );
 }
@@ -589,21 +633,28 @@ impl MemoryExtractor<Property> for ChangingExtractor {
     async fn extract(
         &self,
         _: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<Property>>, ProviderError> {
+    ) -> Result<evimora::Extraction<Property>, ProviderError> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.empty_first && call == 0 {
-            return Ok(vec![]);
+            return Ok(evimora::Extraction {
+                memories: vec![],
+                summary: None,
+            });
         }
-        Ok(vec![ExtractedMemory {
-            content: Property {
-                subject: "water".into(),
-                value: call as i64,
-            },
-            kind: MemoryKind::Fact,
-            entities: Some(vec![]),
-            temporal: Default::default(),
-            metadata: serde_json::json!({}),
-        }])
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: Property {
+                    subject: "water".into(),
+                    value: call as i64,
+                },
+                kind: MemoryKind::Fact,
+                entities: Some(vec![]),
+                temporal: Default::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -629,8 +680,8 @@ async fn typed_retry_and_empty_completion() {
             id: 42,
             json: "unchanged source".into(),
         };
-        let first = manager.ingest(&source).await.unwrap();
-        assert_eq!(manager.ingest(&source).await.unwrap(), first);
+        let first = manager.ingest(&source).await.unwrap().memory_ids;
+        assert_eq!(manager.ingest(&source).await.unwrap().memory_ids, first);
         let results = manager.search(&42, "water").await.unwrap();
         assert_eq!(results.is_empty(), empty_first);
         if !empty_first {

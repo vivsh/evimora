@@ -3,47 +3,6 @@ use crate::postgres::MemoryId;
 use crate::{MemoryLimits, ReconciliationClaim, ReconciliationGroup, ReconciliationSnapshot};
 
 impl MemoryRepository {
-    /// Publishes prepared claims with source validation and idempotency in one short transaction.
-    pub(crate) async fn publish_embedded<C: crate::MemoryContent>(
-        &self,
-        evidence: &StoredEvidence,
-        memories: &[crate::PreparedMemory<C>],
-    ) -> Result<Vec<MemoryId>, PostgresStoreError> {
-        let source = self
-            .evidence_row(
-                &evidence.user_key,
-                &evidence.agent_key,
-                &evidence.evidence_key,
-            )
-            .await?
-            .ok_or(PostgresStoreError::EvidenceNotFound)?;
-        let mut transaction = self.pool.begin().await?;
-        ensure_scope(&mut transaction, &source).await?;
-        let locked = lock_evidence(&mut transaction, source.id).await?;
-        validate_source(&locked, evidence)?;
-        if locked.processed_at.is_none() {
-            let prepared = prepare_embedded(memories)?;
-            let advance = increment_scope_revision(&mut transaction, &locked).await?;
-            insert_prepared(&mut transaction, &locked, &prepared).await?;
-            mark_ready(&mut transaction, locked.id).await?;
-            if !advance.was_pending {
-                mark_projection_current(
-                    &mut transaction,
-                    (&locked.user_key, &locked.agent_key),
-                    advance.revision,
-                )
-                .await?;
-            }
-        }
-        let ids = load_memories_for_evidence(&mut transaction, locked.id)
-            .await?
-            .into_iter()
-            .map(|row| row.id.into())
-            .collect();
-        transaction.commit().await?;
-        Ok(ids)
-    }
-
     /// Reads bounded source groups between matching scope revisions without holding provider-time locks.
     pub(crate) async fn load_embedded_reconciliation<C: crate::MemoryContent>(
         &self,
@@ -179,11 +138,13 @@ async fn publish_source_classification(
 }
 
 /// Converts temporary provider output to backend-assigned UUID rows in source order.
-fn prepare_embedded<C: crate::MemoryContent>(
+pub(super) fn prepare_embedded<C: crate::MemoryContent>(
     memories: &[crate::PreparedMemory<C>],
+    evidence_index: usize,
 ) -> Result<Vec<PreparedMemory>, PostgresStoreError> {
     memories
         .iter()
+        .filter(|m| m.claim.evidence_index == evidence_index)
         .enumerate()
         .map(|(position, m)| {
             Ok(PreparedMemory {
@@ -343,11 +304,17 @@ async fn replace_selected_relations(
 }
 
 /// Rejects deleted/replaced/stale evidence snapshots before any prepared output is persisted.
-fn validate_source(row: &EvidenceRow, evidence: &StoredEvidence) -> Result<(), PostgresStoreError> {
+pub(super) fn validate_source(
+    row: &EvidenceRow,
+    evidence: &StoredEvidence,
+) -> Result<(), PostgresStoreError> {
     if row.stale {
         return Err(PostgresStoreError::EvidenceStale);
     }
     if row.id != evidence.id.as_uuid()
+        || row.user_key != evidence.user_key
+        || row.agent_key != evidence.agent_key
+        || row.evidence_key != evidence.evidence_key
         || row.content_hash != sha256(&evidence.content)
         || row.observed_at != evidence.observed_at
     {

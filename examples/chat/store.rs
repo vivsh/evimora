@@ -3,10 +3,12 @@
 
 use chrono::{DateTime, Utc};
 use evimora::*;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Clone)]
+/// Original application record; completion remains beside its immutable source revision.
 pub(super) struct Message {
     pub id: i64,
     pub conversation_id: Uuid,
@@ -18,6 +20,7 @@ pub(super) struct Message {
 }
 
 impl Message {
+    /// Creates an unprocessed application source for this fixture.
     pub fn new(id: i64, conversation_id: Uuid, content: &str) -> Self {
         Self {
             id,
@@ -39,19 +42,22 @@ impl Evidence for Message {
     }
 }
 
+/// Owns application messages and their claims; the mutex models an atomic store transaction.
 pub(super) struct ChatStore {
-    message: Mutex<Message>,
+    messages: Mutex<BTreeMap<i64, Message>>,
 }
 
 impl ChatStore {
-    pub fn new(message: Message) -> Self {
+    /// Loads an application's native message collection into this in-memory example.
+    pub fn new(messages: Vec<Message>) -> Self {
         Self {
-            message: Mutex::new(message),
+            messages: Mutex::new(messages.into_iter().map(|m| (m.id, m)).collect()),
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Explicit failures for this deliberately limited example backend.
 pub(super) enum StoreError {
     #[error("source no longer matches the application record")]
     ObsoleteSource,
@@ -87,25 +93,32 @@ impl MemoryStore for ChatStore {
         Ok(())
     }
 
+    async fn load_ingestions(
+        &self,
+        sources: &[Message],
+    ) -> Result<Vec<Option<Vec<String>>>, StoreError> {
+        let stored = self.messages.lock().await;
+        validate_sources(&stored, sources)?;
+        Ok(sources
+            .iter()
+            .map(|source| {
+                stored[&source.id]
+                    .memories
+                    .as_ref()
+                    .map(|claims| ids(source.id, claims.len()))
+            })
+            .collect())
+    }
     async fn publish(
         &self,
-        evidence: &Message,
+        sources: &[Message],
         memories: &[PreparedMemory],
-    ) -> Result<Vec<String>, StoreError> {
-        let mut stored = self.message.lock().await;
-        if stored.id != evidence.id
-            || stored.conversation_id != evidence.conversation_id
-            || stored.revision != evidence.revision
-            || stored.content != evidence.content
-            || stored.posted_at != evidence.posted_at
-        {
-            return Err(StoreError::ObsoleteSource);
-        }
-        if let Some(committed) = &stored.memories {
-            return Ok(ids(stored.id, committed.len()));
-        }
+    ) -> Result<Vec<Vec<String>>, StoreError> {
+        let mut stored = self.messages.lock().await;
+        validate_sources(&stored, sources)?;
         if memories.iter().any(|m| {
-            m.claim.temporal != TemporalMetadata::default()
+            m.claim.evidence_index >= sources.len()
+                || m.claim.temporal != TemporalMetadata::default()
                 || m.claim
                     .entities
                     .as_ref()
@@ -113,9 +126,20 @@ impl MemoryStore for ChatStore {
         }) {
             return Err(StoreError::Unsupported);
         }
-        let result = ids(stored.id, memories.len());
-        // No await between mutation and completion: publication includes the empty-batch marker.
-        stored.memories = Some(memories.to_vec());
+        let mut result = Vec::with_capacity(sources.len());
+        for (index, source) in sources.iter().enumerate() {
+            let row = stored
+                .get_mut(&source.id)
+                .ok_or(StoreError::ObsoleteSource)?;
+            let claims = row.memories.get_or_insert_with(|| {
+                memories
+                    .iter()
+                    .filter(|m| m.claim.evidence_index == index)
+                    .cloned()
+                    .collect()
+            });
+            result.push(ids(source.id, claims.len()));
+        }
         Ok(result)
     }
 
@@ -125,26 +149,29 @@ impl MemoryStore for ChatStore {
         query: &PreparedSearch,
     ) -> Result<Vec<SearchResult<String, i64>>, StoreError> {
         validate_query(&query.request)?;
-        let source = self.message.lock().await;
-        if source.conversation_id != *scope {
-            return Ok(Vec::new());
-        }
+        let sources = self.messages.lock().await;
         let terms = query.request.text.to_lowercase();
-        let mut found = source
-            .memories
-            .iter()
-            .flatten()
-            .enumerate()
-            .filter(|(_, m)| {
+        let mut found = sources
+            .values()
+            .filter(|source| source.conversation_id == *scope)
+            .flat_map(|source| {
+                source
+                    .memories
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .map(move |(position, m)| (source, position, m))
+            })
+            .filter(|(_, _, m)| {
                 terms
                     .split_whitespace()
                     .any(|term| m.claim.content.to_lowercase().contains(term))
             })
             .take(query.request.candidate_limit as usize)
             .enumerate()
-            .map(|(rank, (position, m))| {
+            .map(|(rank, (source, position, m))| {
                 result(
-                    &source,
+                    source,
                     m,
                     position,
                     query.request.weights.lexical
@@ -156,6 +183,30 @@ impl MemoryStore for ChatStore {
         found.truncate(query.request.limit as usize);
         Ok(found)
     }
+}
+
+/// Validates all source snapshots and the conversation partition before any batch mutation.
+fn validate_sources(
+    stored: &BTreeMap<i64, Message>,
+    sources: &[Message],
+) -> Result<(), StoreError> {
+    let Some(first) = sources.first() else {
+        return Err(StoreError::ObsoleteSource);
+    };
+    let mut seen = BTreeSet::new();
+    for evidence in sources {
+        let row = stored.get(&evidence.id).ok_or(StoreError::ObsoleteSource)?;
+        if !seen.insert(evidence.id)
+            || first.conversation_id != evidence.conversation_id
+            || row.conversation_id != evidence.conversation_id
+            || row.revision != evidence.revision
+            || row.content != evidence.content
+            || row.posted_at != evidence.posted_at
+        {
+            return Err(StoreError::ObsoleteSource);
+        }
+    }
+    Ok(())
 }
 
 fn ids(source: i64, count: usize) -> Vec<String> {

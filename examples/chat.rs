@@ -28,18 +28,18 @@ async fn main() -> Result<(), DemoError> {
         uuid::Uuid::now_v7(),
         "Vivek prefers aisle seats. Vivek enjoys tea.",
     );
-    let memory = MemoryManager::builder(ChatStore::new(message.clone()))
+    let memory = MemoryManager::builder(ChatStore::new(vec![message.clone()]))
         .memory_extractor(providers::SentenceExtractor)
         .embedding_provider(providers::FixtureEmbedder)
         .build()
         .await?;
-    let ids: Vec<String> = memory.ingest(&message).await?;
+    let ids: Vec<String> = memory.ingest(&message).await?.memory_ids;
     println!("Source ID (i64): {}", message.id);
     println!("Scope type: UUID; claim type: String");
     println!("Published: {ids:?}");
     println!(
         "Retry reused IDs: {}",
-        memory.ingest(&message).await? == ids
+        memory.ingest(&message).await?.memory_ids == ids
     );
     let mut request = SearchRequest::new("aisle")?;
     request.weights = SearchWeights {

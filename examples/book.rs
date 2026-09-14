@@ -33,7 +33,7 @@ async fn main() -> Result<(), DemoError> {
         .embedding_provider(FixtureEmbedder)
         .build()
         .await?;
-    let ids = memory.ingest(&page).await?;
+    let ids = memory.ingest(&page).await?.memory_ids;
     println!(
         "Deterministic fixture: no LLM or semantic embedding provider.\nPage {}: {}",
         page.id, page.text

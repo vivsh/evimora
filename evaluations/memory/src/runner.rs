@@ -91,7 +91,7 @@ impl EvaluationRunner {
                 .store()
                 .accept(&scope, submission(evidence, &group.id)?)
                 .await?;
-            let ids = self.manager.ingest(&source).await?;
+            let ids = self.manager.ingest(&source).await?.memory_ids;
             sources.insert(source.id, evidence.evidence_key.clone());
             if self.options.reconciliation {
                 self.manager.reconcile(&scope, &ids).await?;

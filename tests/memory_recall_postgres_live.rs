@@ -30,14 +30,18 @@ impl MemoryExtractor for StaticExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(Vec::new()),
-            kind: MemoryKind::Fact,
-            temporal: TemporalMetadata::default(),
-            metadata: serde_json::json!({}),
-        }])
+    ) -> Result<evimora::Extraction, ProviderError> {
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(Vec::new()),
+                kind: MemoryKind::Fact,
+                temporal: TemporalMetadata::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 

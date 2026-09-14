@@ -24,7 +24,17 @@ impl MemoryStore for Store {
     ) -> Result<(), TestError> {
         Ok(())
     }
-    async fn publish(&self, _: &Message<i64>, _: &[PreparedMemory]) -> Result<Vec<i64>, TestError> {
+    async fn load_ingestions(
+        &self,
+        _: &[Message<i64>],
+    ) -> Result<Vec<Option<Vec<i64>>>, TestError> {
+        Err(TestError)
+    }
+    async fn publish(
+        &self,
+        _: &[Message<i64>],
+        _: &[PreparedMemory],
+    ) -> Result<Vec<Vec<i64>>, TestError> {
         Err(TestError)
     }
     async fn search(

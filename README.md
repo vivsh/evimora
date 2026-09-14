@@ -37,8 +37,8 @@ let memory = MemoryManager::builder(store)
     .build()
     .await?;
 
-let ids = memory.ingest(&evidence).await?;
-memory.reconcile(&scope, &ids).await?;
+let result = memory.ingest(&evidence).await?;
+memory.reconcile(&scope, &result.memory_ids).await?;
 let results = memory.search(&scope, "preferred seating").await?;
 ```
 
@@ -61,14 +61,38 @@ kind, temporal metadata, application metadata and staleness. Search results add
 scores, support counts and conflict IDs, not backend scope or index fields.
 
 Stores own atomic publication, source validity, idempotency and completion,
-including empty extraction. Calling `ingest()` again may repeat provider work;
-publication retries return the previously committed IDs. The application owns
+including empty extraction. Completed no-summary retries skip providers;
+concurrent publication returns the first committed IDs. The application owns
 job scheduling, authorization, leases, retention and retries. A scope is a data
 selection partition, not a lease or an authorization grant.
 
-Each claim has one evidence unit. That unit can be an immutable conversation
-segment containing multiple messages. The caller tracks its constituent
-messages and invalidates the segment when any required source changes.
+Each claim has exactly one owning evidence. For chat, supply several messages
+as shared context without creating an artificial conversation-segment record:
+
+```rust,ignore
+let result = memory.ingest_many(&messages).summary(2048).await?;
+// result.memory_ids includes prior committed claims, ordered by input source.
+if let Some(summary) = result.summary {
+    // Your application owns saving it and supplying it to its history preparer.
+}
+```
+
+The extractor assigns every claim an `evidence_index` in the original input
+slice. Other messages may supply essential meaning: “Where does your sister
+live?” + “Pune.” can yield “The user's sister lives in Pune,” owned by the reply.
+Deleting the reply invalidates that claim; deleting the contextual question
+later does not. The owner is lifecycle provenance, not an exhaustive support set.
+Use a caller-owned aggregate evidence instead when all constituent messages
+must be deletion dependencies.
+
+`.summary(max_bytes)` requests a required, nonblank summary of the entire input
+in the same extraction call. Evimora never persists, embeds or indexes summaries.
+Cached summary requests invoke extraction with zero eligible owners; retries
+can return different summaries. Batch publication is atomic, and every source
+is validated before extraction and again at commit. Empty, duplicate,
+mixed-scope or oversized batches fail; Evimora never chunks them implicitly.
+Defaults: 64 sources, 128 KiB combined source text, 64 claims per ingestion.
+See the [batch chat demo](examples/chat_batch.rs): `cargo run --example chat_batch`.
 
 ## First-class typed content
 
@@ -97,8 +121,9 @@ typed extraction, reconciliation, results, reranking and context. The payload
 is authoritative. `memory.text()` derives its default searchable representation.
 Bump `REVISION` whenever content semantics or rendering changes.
 
-Extractors receive a borrowed `request.contract`, including the complete Draft
-2020-12 response schema, and use `request.decode::<Preference>(&raw_json)?`.
+Extractors use `request.schema()` for the complete Draft 2020-12 wire schema,
+including eligible evidence indices and summary policy, and use
+`request.decode::<Preference>(&raw_json)?` to obtain `Extraction<Preference>`.
 The manager independently validates typed provider output before embedding or
 publication. Invalid batches fail completely, without fallback or implicit retry.
 Schemas originate from Rust types; external schema references are rejected.
@@ -110,6 +135,7 @@ edge export:
 ```sh
 cargo run --example book
 cargo bench --bench typed_content
+cargo bench --bench batch_ingestion
 ```
 
 Both use deterministic fixtures and constant vectors, not LLM extraction or

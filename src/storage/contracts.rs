@@ -38,16 +38,26 @@ pub trait MemoryStore: Send + Sync {
         content: &crate::ContentProfile,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Atomically publishes all claims, vectors, entities, and completion for this source.
-    /// First publication returns one unique native ID per claim in input order. A retry
-    /// returns the previously committed IDs even when repeated model output differs.
-    /// Must reject deleted/obsolete sources and preserve provenance for the actual revision.
-    /// An empty slice is successful completed processing, not an unprocessed source.
+    /// Reads consistent completion/ID groups in input order, validating every source first.
+    /// Reject duplicate identities, incompatible revisions, deleted/stale sources, and mixed
+    /// authorization scopes before evidence can be sent to a provider. None means unprocessed;
+    /// Some(empty) means successfully completed without claims. This operation is read-only.
+    #[allow(clippy::type_complexity)]
+    fn load_ingestions(
+        &self,
+        evidences: &[Self::Evidence],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<Self::MemoryId>>>, Self::Error>> + Send;
+
+    /// Atomically publishes new claims and completion across the supplied source batch.
+    /// Revalidate all sources, including context-only ones, before mutation. Claim indices
+    /// select owners; each owner's positions follow filtered extractor order. Return one ID
+    /// group per input source. Previously completed sources always retain their original IDs.
+    /// Complete unprocessed sources with no claims too. Never hold locks across provider calls.
     fn publish(
         &self,
-        evidence: &Self::Evidence,
+        evidences: &[Self::Evidence],
         memories: &[PreparedMemory<Self::Content>],
-    ) -> impl Future<Output = Result<Vec<Self::MemoryId>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<Vec<Self::MemoryId>>, Self::Error>> + Send;
 
     /// Searches one scope with complete requested temporal, stale, fusion and relation semantics.
     /// Conflict counterparts must be complete even when they extend the ordinary result limit.

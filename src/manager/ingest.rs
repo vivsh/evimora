@@ -1,49 +1,83 @@
-use super::{MemoryManager, MemoryManagerError, validation};
+use super::{Ingestion, MemoryManager, MemoryManagerError, validation};
 use crate::{
-    EntityExtractionInput, Evidence, ExtractedMemory, ExtractionRequest, MemoryStore,
-    PreparedMemory,
+    EntityExtractionInput, Evidence, ExtractedMemory, ExtractionEvidence, ExtractionRequest,
+    MemoryStore, PreparedMemory,
 };
 use std::collections::BTreeSet;
 
 impl<S: MemoryStore> MemoryManager<S> {
-    /// Extracts and atomically publishes claims from an existing application record.
-    /// The store owns idempotency and obsolete-source rejection; no source row or job is created.
-    pub async fn ingest(
+    /// Reads all context but extracts only incomplete sources, then publishes atomically.
+    pub(super) async fn run_ingestion(
         &self,
-        evidence: &S::Evidence,
-    ) -> Result<Vec<S::MemoryId>, MemoryManagerError<S::Error>> {
-        let content = evidence.content();
-        if content.trim().is_empty() || content.len() > self.limits.max_evidence_bytes {
-            return Err(MemoryManagerError::InvalidInput(
-                "empty or oversized evidence; chunk it in the application".into(),
-            ));
+        evidences: &[S::Evidence],
+        summary_max_bytes: Option<usize>,
+    ) -> Result<Ingestion<S::MemoryId>, MemoryManagerError<S::Error>> {
+        validate_input(evidences, &self.limits, summary_max_bytes)?;
+        let cached = self
+            .store
+            .load_ingestions(evidences)
+            .await
+            .map_err(MemoryManagerError::Store)?;
+        validate_ids(cached.iter().map(Option::as_deref), evidences.len())?;
+        let eligible = cached
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ids)| ids.is_none().then_some(i))
+            .collect::<Vec<_>>();
+        if eligible.is_empty() && summary_max_bytes.is_none() {
+            return Ok(Ingestion {
+                memory_ids: cached.into_iter().flatten().flatten().collect(),
+                summary: None,
+            });
         }
-        let mut claims = self
-            .extractor
-            .extract(ExtractionRequest {
-                contract: &self.contract,
-                evidence: content.to_owned(),
-                observed_at: evidence.observed_at(),
-                max_memories: self.limits.max_memories_per_evidence,
-                memory_token_target: self.limits.memory_token_target,
-            })
+        let output = self
+            .extract(evidences, &eligible, summary_max_bytes)
             .await?;
-        self.contract.validate(&claims)?;
+        let mut claims = output.memories;
         let texts = render_claims(&claims, self.limits.max_memory_bytes)?;
         validation::claims(&claims, &self.limits).map_err(MemoryManagerError::InvalidInput)?;
         self.resolve_entities(&mut claims, &texts).await?;
         let prepared = self.embed_claims(claims, texts).await?;
         let ids = self
             .store
-            .publish(evidence, &prepared)
+            .publish(evidences, &prepared)
             .await
             .map_err(MemoryManagerError::Store)?;
-        if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-            return Err(MemoryManagerError::InvalidInput(
-                "store publication returned an invalid ID batch".into(),
-            ));
-        }
-        Ok(ids)
+        validate_ids(ids.iter().map(|ids| Some(ids.as_slice())), evidences.len())?;
+        Ok(Ingestion {
+            memory_ids: ids.into_iter().flatten().collect(),
+            summary: output.summary,
+        })
+    }
+
+    /// Supplies all context with eligible owners, then independently validates complete output.
+    async fn extract(
+        &self,
+        evidences: &[S::Evidence],
+        eligible: &[usize],
+        summary_max_bytes: Option<usize>,
+    ) -> Result<crate::Extraction<S::Content>, MemoryManagerError<S::Error>> {
+        let inputs = evidences
+            .iter()
+            .map(|source| ExtractionEvidence {
+                content: source.content(),
+                observed_at: source.observed_at(),
+            })
+            .collect::<Vec<_>>();
+        let output = self
+            .extractor
+            .extract(ExtractionRequest {
+                contract: &self.contract,
+                evidences: &inputs,
+                extract_indices: eligible,
+                summary_max_bytes,
+                max_memories: self.limits.max_memories_per_ingestion,
+                memory_token_target: self.limits.memory_token_target,
+            })
+            .await?;
+        self.contract
+            .validate(&output, eligible, summary_max_bytes)?;
+        Ok(output)
     }
 
     /// Completes only omitted entity analysis; explicitly empty entities remain authoritative.
@@ -110,6 +144,55 @@ impl<S: MemoryStore> MemoryManager<S> {
             })
             .collect())
     }
+}
+
+/// Bounds all context before source lookup or provider access, with checked byte arithmetic.
+fn validate_input<E: Evidence, Error: std::error::Error + 'static>(
+    evidences: &[E],
+    limits: &crate::MemoryLimits,
+    summary: Option<usize>,
+) -> Result<(), MemoryManagerError<Error>> {
+    if summary == Some(0) {
+        return Err(crate::ContentError::SummarySize.into());
+    }
+    let bytes = evidences.iter().try_fold(0usize, |sum, source| {
+        (!source.content().trim().is_empty()).then_some(())?;
+        sum.checked_add(source.content().len())
+    });
+    if evidences.is_empty()
+        || evidences.len() > limits.max_evidences_per_ingestion
+        || bytes.is_none_or(|n| n > limits.max_ingestion_bytes)
+    {
+        return Err(MemoryManagerError::InvalidInput(
+            "empty or oversized evidence batch; chunk it in the application".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the positional store response and globally unique committed identities.
+fn validate_ids<'a, Id: Ord + 'a, Error: std::error::Error + 'static>(
+    groups: impl Iterator<Item = Option<&'a [Id]>>,
+    expected: usize,
+) -> Result<(), MemoryManagerError<Error>> {
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    for group in groups {
+        count += 1;
+        for id in group.into_iter().flatten() {
+            if !seen.insert(id) {
+                return Err(MemoryManagerError::InvalidInput(
+                    "store returned duplicate claim IDs".into(),
+                ));
+            }
+        }
+    }
+    if count != expected {
+        return Err(MemoryManagerError::InvalidInput(
+            "store returned an invalid source group count".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Renders once, preserving structured byte-limit failures and the exact document to embed/store.

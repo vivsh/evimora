@@ -32,9 +32,9 @@ let memory = MemoryManager::builder(store)
     .build()
     .await?;
 
-let ids = memory.ingest(&evidence).await?;
+let result = memory.ingest(&evidence).await?;
 
-memory.reconcile(&scope, &ids).await?;
+memory.reconcile(&scope, &result.memory_ids).await?;
 
 let results = memory.search(&scope, "What does Vivek prefer?").await?;
 ```
@@ -56,14 +56,27 @@ migrations or start background workers.
 One evidence unit produces zero or more claims. Each claim belongs to one
 evidence unit. Separate claims can corroborate the same logical fact.
 
-An evidence unit may represent a conversation segment rather than one message:
+Several evidence records can provide shared context:
 
 > User: I'm moving next month.\
 > Assistant: Which city?\
 > User: Pune.
 
-Together these support a moving plan with a destination. Your application can
-supply a bounded, immutable segment containing those messages:
+Together these support a moving plan with a destination. Supply the ordered
+messages directly; the extracted claim names exactly one owning message:
+
+```rust,ignore
+let result = memory.ingest_many(&messages).summary(2048).await?;
+// result.memory_ids: native committed IDs in source/position order.
+// result.summary: optional caller-owned text describing the supplied evidence.
+```
+
+The owner can rely on essential context from other supplied messages. Its
+`evidence_index` is a zero-based request index, mapped to a native evidence ID
+by storage. It is not a universal ID and must not be persisted as provenance.
+Deleting the owner removes its claims; deleting another contextual message
+later does not. If every supporting message must be a deletion dependency,
+the application can instead supply its own immutable aggregate evidence:
 
 ```rust,ignore
 use chrono::{DateTime, Utc};
@@ -103,14 +116,49 @@ require converting them to a universal identifier format.
 | `MemoryReconciler<Id, Content = String>` | Classify relationships between complete typed claims. |
 | `MemoryReranker<Id, Content = String>` | Reorder complete typed candidates. |
 
-An extractor receives an `ExtractionRequest`: normalized evidence text,
-observation time, maximum claim count, target claim size, and a borrowed immutable
-`ExtractionContract`. `request.contract.schema()` is the complete Draft 2020-12
-JSON response schema, including the `{"memories": [...]}` envelope and common
-annotations. Send that schema to the provider, then call
+An extractor receives an `ExtractionRequest`: a borrowed ordered `evidences`
+slice (each with `content` and `observed_at`), eligible `extract_indices`,
+`summary_max_bytes`, maximum claim count, and target claim size.
+`request.schema()` projects these operation limits into the complete Draft
+2020-12 response schema without recompiling the manager's immutable validator.
+Send that schema and all context to the provider, then call
 `request.decode::<Content>(&raw_json)` to validate before deserializing.
-`ExtractedMemory<Content>` carries `content`, kind, temporal metadata, entities
-and metadata. No separate LLM-written summary is accepted.
+It returns `Extraction<Content> { memories, summary }`.
+`ExtractedMemory<Content>` carries `evidence_index`, `content`, kind, temporal
+metadata, entities and metadata. Only indices in `extract_indices` may own
+new claims; other evidence remains context, with original indices unchanged.
+
+Example wire output for a two-message exchange:
+
+```json
+{"memories":[{"evidence_index":1,"content":"The user's sister lives in Pune.","kind":"fact","entities":[]}],"summary":"The user said their sister lives in Pune."}
+```
+
+The optional summary is plain evidence-summary text, not a rendered list of
+claims. With `.summary(max_bytes)`, it must be present, nonblank and within the
+UTF-8 byte cap. Without that option it must be omitted or null. The caller owns
+its persistence and use with Pravah's history preparer; Evimora has no Pravah
+dependency and never embeds/indexes/stores this summary. No previous summary
+is accepted or implicitly updated. The caller chooses its history window and
+handles any rolling-summary policy itself.
+
+Within an application's `HistoryPreparer::prepare`, after mapping a nonempty
+completed prefix to the original evidence records:
+
+```rust,ignore
+let result = memory.ingest_many(&selected_messages).summary(2048).await?;
+Ok(pravah::history::HistoryReplacement {
+    evict_indices: (0..selected_entry_count).collect(),
+    summary: result.summary,
+})
+```
+
+History-entry indices and extraction evidence indices are separate coordinate
+systems. The caller owns their mapping, preserves whole exchanges and leaves
+Pravah's protected current exchange untouched. Evimora publication may commit
+even if subsequent history replacement fails; retries reuse claim IDs but may
+regenerate the summary. Both crates use `jsonschema = "0.49.9"` with default
+features disabled; neither requires adding a runtime dependency on the other.
 
 The manager independently validates typed output even if the provider skips
 `decode`. Malformed JSON, schema violations, incompatible decoders, oversized
@@ -156,7 +204,8 @@ Its operations are:
 | Method | Contract |
 | --- | --- |
 | `validate(embedding, content)` | Check both compatibility profiles without creating schema. |
-| `publish()` | Atomically persist prepared claims and completion; return native IDs. |
+| `load_ingestions(&evidences)` | Validate all source snapshots and scopes; return one `None` or `Some(ids)` per input. `Some([])` is completed. |
+| `publish(&evidences, &prepared)` | Revalidate every source and atomically publish incomplete owners; return one ID vector per input, including existing claims. |
 | `search()` | Execute scoped retrieval with the requested semantics. |
 
 The manager passes operation-local values:
@@ -177,9 +226,27 @@ zero-claim extraction, and return previously committed IDs on publication
 retries even if repeated model output differs. Unsupported search semantics
 must return an error rather than silently weaken a filter.
 
-Repeating `ingest()` repeats provider work. The store prevents duplicate
-publication; the caller prevents duplicate expensive work through its own job
-scheduling or coordination.
+Single and batch entry points return the same lazy `Ingest<'_, S>` request.
+Nothing happens until awaited. The resulting `Ingestion<Id>` contains
+`memory_ids: Vec<Id>` and `summary: Option<String>`. All-complete requests
+without a summary skip extraction and embeddings. With a summary requested,
+all sources remain context but `extract_indices` is empty, so the provider
+must return zero claims. Cached-only paths still validate source snapshots.
+
+For mixed batches, only incomplete owners are eligible. Preserve the original
+indices, filter extractor output per owner, then assign contiguous source-local
+positions. Every source (including context-only) is revalidated in the same
+atomic publication. First committed claims win per source even if later input
+context or model output differs. This is deliberately not cross-context
+re-extraction; source versioning/invalidation belongs to the application.
+Two racing callers may still both pay provider costs; caller coordination can
+avoid that. Claims are atomic within the store, but caller summary persistence
+is a separate transaction and cannot be made atomic by Evimora.
+
+The default ingestion limits are 64 evidence items, 128 KiB combined source
+text and 64 total new claims. Empty, duplicate, mixed-scope, obsolete, deleted
+or oversized inputs fail; no implicit splitting, fallback, truncation or retry.
+PostgreSQL retains schema v4: this change adds no stored state or migrations.
 
 See [the storage contracts](../src/storage/contracts.rs) for the exact bounds
 and publication requirements.
@@ -449,9 +516,10 @@ ingestion. Neither measures LLM quality or production database throughput.
 ## The API to remember
 
 ```rust,ignore
-memory.ingest(&evidence).await?;
-memory.reconcile(&scope, &ids).await?;
-memory.search(&scope, query).await?;
+let ingestion = memory.ingest(&evidence).await?;
+// Or: memory.ingest_many(&messages).summary(2048).await?;
+memory.reconcile(&scope, &ingestion.memory_ids).await?;
+let results = memory.search(&scope, query).await?;
 assembler.assemble(&results, options)?;
 ```
 

@@ -6,6 +6,12 @@ mod storage_traits;
 #[path = "memory_postgres_live/typed.rs"]
 mod typed;
 
+#[path = "memory_postgres_live/batch.rs"]
+mod batch;
+
+#[path = "memory_postgres_live/transactions.rs"]
+mod transactions;
+
 use std::str::FromStr;
 use std::sync::{
     Arc,
@@ -37,7 +43,7 @@ impl MemoryExtractor for FlakyExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
+    ) -> Result<evimora::Extraction, ProviderError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(ProviderError::new(
                 "transient_extraction",
@@ -45,19 +51,23 @@ impl MemoryExtractor for FlakyExtractor {
                 true,
             ));
         }
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(vec![ExtractedEntity {
-                entity_key: "seat:aisle".to_owned(),
-                kind: "preference".to_owned(),
-                canonical_name: "Aisle seat".to_owned(),
-                aliases: vec!["aisle".to_owned()],
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(vec![ExtractedEntity {
+                    entity_key: "seat:aisle".to_owned(),
+                    kind: "preference".to_owned(),
+                    canonical_name: "Aisle seat".to_owned(),
+                    aliases: vec!["aisle".to_owned()],
+                    metadata: serde_json::json!({}),
+                }]),
+                kind: MemoryKind::Fact,
+                temporal: TemporalMetadata::default(),
                 metadata: serde_json::json!({}),
-            }]),
-            kind: MemoryKind::Fact,
-            temporal: TemporalMetadata::default(),
-            metadata: serde_json::json!({}),
-        }])
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -119,14 +129,18 @@ impl MemoryExtractor for StaticExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(Vec::new()),
-            kind: MemoryKind::Fact,
-            temporal: TemporalMetadata::default(),
-            metadata: serde_json::json!({}),
-        }])
+    ) -> Result<evimora::Extraction, ProviderError> {
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(Vec::new()),
+                kind: MemoryKind::Fact,
+                temporal: TemporalMetadata::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -141,27 +155,31 @@ impl MemoryExtractor for TemporalExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        let valid_from = if request.evidence.contains("Paris") {
+    ) -> Result<evimora::Extraction, ProviderError> {
+        let valid_from = if request.evidences[0].content.to_owned().contains("Paris") {
             Some(timestamp("2020-01-01T00:00:00Z"))
-        } else if request.evidence.contains("Berlin") {
+        } else if request.evidences[0].content.to_owned().contains("Berlin") {
             Some(timestamp("2024-01-01T00:00:00Z"))
         } else {
             None
         };
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(Vec::new()),
-            kind: MemoryKind::State,
-            temporal: TemporalMetadata {
-                valid_from,
-                valid_until: None,
-                event_at: None,
-                precision: TemporalPrecision::Day,
-                state: TemporalState::Ongoing,
-            },
-            metadata: serde_json::json!({}),
-        }])
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(Vec::new()),
+                kind: MemoryKind::State,
+                temporal: TemporalMetadata {
+                    valid_from,
+                    valid_until: None,
+                    event_at: None,
+                    precision: TemporalPrecision::Day,
+                    state: TemporalState::Ongoing,
+                },
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -232,17 +250,21 @@ impl MemoryExtractor for BlockingExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
+    ) -> Result<evimora::Extraction, ProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         self.release.notified().await;
-        Ok(vec![ExtractedMemory {
-            content: request.evidence,
-            entities: Some(Vec::new()),
-            kind: MemoryKind::Fact,
-            temporal: TemporalMetadata::default(),
-            metadata: serde_json::json!({}),
-        }])
+        Ok(evimora::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: request.evidences[0].content.to_owned(),
+                entities: Some(Vec::new()),
+                kind: MemoryKind::Fact,
+                temporal: TemporalMetadata::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -583,7 +605,7 @@ async fn exercise_pipeline(manager: &MemoryManager<PostgresStore>, calls: &Arc<A
             .processed_at
             .is_none()
     );
-    let ids = manager.ingest(&evidence).await.unwrap();
+    let ids = manager.ingest(&evidence).await.unwrap().memory_ids;
     assert_eq!(ids.len(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     manager.reconcile(&scope, &ids).await.unwrap();
@@ -738,7 +760,7 @@ async fn publish(
         .accept(scope, EvidenceSubmission::new(key, text).unwrap())
         .await
         .unwrap();
-    let ids = manager.ingest(&evidence).await.unwrap();
+    let ids = manager.ingest(&evidence).await.unwrap().memory_ids;
     manager.reconcile(scope, &ids).await.unwrap();
     ids
 }

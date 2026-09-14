@@ -1,7 +1,8 @@
 use crate::{Embedding, ExtractedMemory, ReconciliationGroup, SearchRequest};
 
 /// One validated extraction result awaiting store-assigned identity and atomic publication.
-/// Slice order supplies the position; all entity analysis is complete before publication.
+/// Filter by `claim.evidence_index` before assigning source-local positions in slice order.
+/// All entity analysis is complete before publication; request indices are not durable provenance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMemory<Content = String> {
     /// Exact rendered document supplied to the embedding provider.

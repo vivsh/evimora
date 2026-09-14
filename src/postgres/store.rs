@@ -35,6 +35,32 @@ impl<Content: crate::MemoryContent> PostgresStore<Content> {
         scope: &(String, String),
         submission: EvidenceSubmission,
     ) -> Result<StoredEvidence, PostgresStoreError> {
+        let pool = self.repository.pool();
+        let mut transaction = pool.begin().await?;
+        let evidence = self.accept_in(&mut transaction, scope, submission).await?;
+        transaction.commit().await?;
+        Ok(evidence)
+    }
+
+    /// Accept evidence without committing the caller's transaction.
+    /// Coordinate application source ownership before calling; roll back on error.
+    pub async fn accept_in(
+        &self,
+        transaction: &mut mool::DbTransaction<'_>,
+        scope: &(String, String),
+        submission: EvidenceSubmission,
+    ) -> Result<StoredEvidence, PostgresStoreError> {
+        let row = self.submission_row(scope, submission)?;
+        let (stored, _) = MemoryRepository::accept_evidence_in(transaction, row).await?;
+        MemoryRepository::stored_evidence(stored)
+    }
+
+    /// Validate caller-owned evidence before any database mutation.
+    fn submission_row(
+        &self,
+        scope: &(String, String),
+        submission: EvidenceSubmission,
+    ) -> Result<EvidenceRow, PostgresStoreError> {
         if scope.0.trim().is_empty()
             || scope.1.trim().is_empty()
             || scope.0.len() > 512
@@ -49,7 +75,7 @@ impl<Content: crate::MemoryContent> PostgresStore<Content> {
             ));
         }
         let now = Utc::now();
-        let row = EvidenceRow {
+        Ok(EvidenceRow {
             id: EvidenceId::new().as_uuid(),
             user_key: scope.0.clone(),
             agent_key: scope.1.clone(),
@@ -63,12 +89,7 @@ impl<Content: crate::MemoryContent> PostgresStore<Content> {
             extractor_revision: self.profile.extractor_revision.clone(),
             reconciler_revision: Some(self.profile.reconciler_revision.clone()),
             stale: false,
-        };
-        let (stored, _) = self.repository.accept_evidence(row).await?;
-        self.repository
-            .evidence(&scope.0, &scope.1, &stored.evidence_key)
-            .await?
-            .ok_or(PostgresStoreError::EvidenceNotFound)
+        })
     }
 
     /// Loads accepted evidence without creating a job or acquiring a processing lease.
@@ -123,6 +144,42 @@ impl<Content: crate::MemoryContent> PostgresStore<Content> {
                 MemoryLimits::default().max_foreground_projection_nodes,
             )
             .await
+    }
+
+    /// Delete evidence and repair relation visibility without committing; roll back on error.
+    pub async fn delete_in(
+        &self,
+        transaction: &mut mool::DbTransaction<'_>,
+        scope: &(String, String),
+        evidence_key: &str,
+    ) -> Result<(), PostgresStoreError> {
+        MemoryRepository::delete_evidence_in(
+            transaction,
+            &scope.0,
+            &scope.1,
+            evidence_key,
+            MemoryLimits::default().max_foreground_projection_nodes,
+        )
+        .await
+    }
+
+    /// Delete all evidence, claims, entities, and revision state in a scope, preserving the profile.
+    /// Does not commit. The caller must exclude new acceptance through its source-owner locks.
+    pub async fn delete_scope_in(
+        &self,
+        transaction: &mut mool::DbTransaction<'_>,
+        scope: &(String, String),
+    ) -> Result<(), PostgresStoreError> {
+        MemoryRepository::delete_scope_in(transaction, &scope.0, &scope.1).await
+    }
+
+    /// Delete a whole scope in one transaction; coordinate source-owner deletion externally.
+    pub async fn delete_scope(&self, scope: &(String, String)) -> Result<(), PostgresStoreError> {
+        let pool = self.repository.pool();
+        let mut transaction = pool.begin().await?;
+        self.delete_scope_in(&mut transaction, scope).await?;
+        transaction.commit().await?;
+        Ok(())
     }
 }
 
@@ -183,12 +240,19 @@ impl<Content: crate::MemoryContent> MemoryStore for PostgresStore<Content> {
         Ok(())
     }
 
+    async fn load_ingestions(
+        &self,
+        evidences: &[StoredEvidence],
+    ) -> Result<Vec<Option<Vec<MemoryId>>>, Self::Error> {
+        self.repository.load_ingestions(evidences).await
+    }
+
     async fn publish(
         &self,
-        evidence: &StoredEvidence,
+        evidences: &[StoredEvidence],
         memories: &[PreparedMemory<Content>],
-    ) -> Result<Vec<MemoryId>, Self::Error> {
-        self.repository.publish_embedded(evidence, memories).await
+    ) -> Result<Vec<Vec<MemoryId>>, Self::Error> {
+        self.repository.publish_embedded(evidences, memories).await
     }
 
     async fn search(

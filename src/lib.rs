@@ -9,7 +9,7 @@ mod providers;
 mod recall;
 mod storage;
 
-pub use manager::{MemoryManager, MemoryManagerBuilder, MemoryManagerError};
+pub use manager::{Ingest, Ingestion, MemoryManager, MemoryManagerBuilder, MemoryManagerError};
 pub use storage::{
     Evidence, MemoryStore, PreparedMemory, PreparedSearch, ReconciliationSnapshot,
     ReconciliationStore,
@@ -28,9 +28,9 @@ pub use model::{
 };
 pub use providers::{
     EmbeddingProfile, EmbeddingProvider, EntityExtractionInput, EntityExtractor, ExtractedEntity,
-    ExtractedMemory, ExtractionRequest, MemoryExtractor, MemoryReconciler, MemoryReranker,
-    ProviderError, ReconciliationClaim, ReconciliationDecision, ReconciliationGroup,
-    ReconciliationOutcome, RerankCandidate, RerankRequest, RerankResult,
+    ExtractedMemory, Extraction, ExtractionEvidence, ExtractionRequest, MemoryExtractor,
+    MemoryReconciler, MemoryReranker, ProviderError, ReconciliationClaim, ReconciliationDecision,
+    ReconciliationGroup, ReconciliationOutcome, RerankCandidate, RerankRequest, RerankResult,
 };
 pub use recall::{
     RecallBatch, RecallCandidate, RecallError, RecallEvent, RecallEventKind, RecallId,

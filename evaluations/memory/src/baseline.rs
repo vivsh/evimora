@@ -115,8 +115,8 @@ async fn baseline_manager(
     pool: &sqlx::PgPool,
 ) -> Result<MemoryManager<PostgresStore>, EvaluationError> {
     let limits = MemoryLimits {
-        max_evidence_bytes: 4 * 1024 * 1024,
-        max_memories_per_evidence: 512,
+        max_ingestion_bytes: 4 * 1024 * 1024,
+        max_memories_per_ingestion: 512,
         max_memory_bytes: 4 * 1024,
         max_reconciliation_group: 1_000,
         ..MemoryLimits::default()
@@ -143,21 +143,25 @@ impl MemoryExtractor for BaselineExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        let chunks = chunks(&request.evidence, MAX_CLAIM_BYTES);
+    ) -> Result<evimora::Extraction, ProviderError> {
+        let chunks = chunks(request.evidences[0].content, MAX_CLAIM_BYTES);
         if chunks.len() > request.max_memories {
             return Err(provider_error("evidence exceeds deterministic chunk bound"));
         }
-        Ok(chunks
-            .into_iter()
-            .enumerate()
-            .map(|(index, text)| extracted_memory(text, index))
-            .collect())
+        Ok(evimora::Extraction {
+            memories: chunks
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| extracted_memory(text, index))
+                .collect(),
+            summary: None,
+        })
     }
 }
 
 fn extracted_memory(text: String, index: usize) -> ExtractedMemory {
     ExtractedMemory {
+        evidence_index: 0,
         content: text,
         entities: Some(Vec::new()),
         kind: MemoryKind::Fact,

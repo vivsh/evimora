@@ -41,14 +41,18 @@ impl<C: MemoryContent> MemoryExtractor<C> for TypedExtractor<C> {
     async fn extract(
         &self,
         _: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<C>>, ProviderError> {
-        Ok(vec![ExtractedMemory {
-            content: self.0.clone(),
-            kind: MemoryKind::Fact,
-            entities: Some(vec![]),
-            temporal: Default::default(),
-            metadata: serde_json::json!({}),
-        }])
+    ) -> Result<crate::Extraction<C>, ProviderError> {
+        Ok(crate::Extraction {
+            memories: vec![ExtractedMemory {
+                evidence_index: 0,
+                content: self.0.clone(),
+                kind: MemoryKind::Fact,
+                entities: Some(vec![]),
+                temporal: Default::default(),
+                metadata: serde_json::json!({}),
+            }],
+            summary: None,
+        })
     }
 }
 
@@ -73,7 +77,8 @@ where
                 content: "source".into()
             })
             .await
-            .unwrap(),
+            .unwrap()
+            .memory_ids,
         vec![id.clone()]
     );
     let results = manager.search(&id, "claim").await.unwrap();

@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::{profile::canonical, schema};
-use crate::{ContentError, ContentProfile, ExtractedMemory, MemoryContent, MemoryLimits};
+use crate::{ContentError, ContentProfile, Extraction, MemoryContent, MemoryLimits};
 
 /// Immutable complete output schema and reusable validator owned by one manager.
 /// Construction never resolves HTTP/file references or installs a global registry.
@@ -44,23 +44,27 @@ impl ExtractionContract {
     pub fn decode<C: MemoryContent>(
         &self,
         json: &str,
-    ) -> Result<Vec<ExtractedMemory<C>>, ContentError> {
+        extract_indices: &[usize],
+        summary_max_bytes: Option<usize>,
+    ) -> Result<Extraction<C>, ContentError> {
         self.check_profile::<C>()?;
         let value: Value = serde_json::from_str(json).map_err(|_| ContentError::InvalidJson)?;
         self.validate_value(&value)?;
-        let output: schema::Output<C> =
-            serde_json::from_value(value).map_err(|_| ContentError::InvalidJson)?;
-        Ok(output.memories)
+        super::operation::validate(&value, extract_indices, summary_max_bytes)?;
+        serde_json::from_value(value).map_err(|_| ContentError::InvalidJson)
     }
 
     /// Independently validates typed provider output using the already compiled validator.
     pub fn validate<C: MemoryContent>(
         &self,
-        claims: &[ExtractedMemory<C>],
+        output: &Extraction<C>,
+        extract_indices: &[usize],
+        summary_max_bytes: Option<usize>,
     ) -> Result<(), ContentError> {
         self.check_profile::<C>()?;
-        let value = serde_json::json!({"memories": serde_json::to_value(claims).map_err(|_| ContentError::InvalidJson)?});
-        self.validate_value(&value)
+        let value = serde_json::to_value(output).map_err(|_| ContentError::InvalidJson)?;
+        self.validate_value(&value)?;
+        super::operation::validate(&value, extract_indices, summary_max_bytes)
     }
 
     fn check_profile<C: MemoryContent>(&self) -> Result<(), ContentError> {

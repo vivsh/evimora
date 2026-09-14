@@ -7,8 +7,12 @@ use std::collections::BTreeSet;
 /// Checks portable configuration bounds independently of any backend index limits.
 pub(super) fn limits(limits: &MemoryLimits, errors: &mut Vec<String>) {
     for (name, value) in [
-        ("evidence bytes", limits.max_evidence_bytes),
-        ("memories per evidence", limits.max_memories_per_evidence),
+        ("ingestion bytes", limits.max_ingestion_bytes),
+        (
+            "evidences per ingestion",
+            limits.max_evidences_per_ingestion,
+        ),
+        ("memories per ingestion", limits.max_memories_per_ingestion),
         ("memory bytes", limits.max_memory_bytes),
         ("token target", limits.memory_token_target as usize),
         (
@@ -20,11 +24,11 @@ pub(super) fn limits(limits: &MemoryLimits, errors: &mut Vec<String>) {
             errors.push(format!("{name} must be positive"));
         }
     }
-    if limits.max_reconciliation_group <= limits.max_memories_per_evidence
+    if limits.max_reconciliation_group <= limits.max_memories_per_ingestion
         || limits.max_reconciliation_group > 1_000
     {
         errors.push(
-            "reconciliation group must exceed memories per evidence and not exceed 1000".into(),
+            "reconciliation group must exceed memories per ingestion and not exceed 1000".into(),
         );
     }
     if !(1..=100).contains(&limits.reconciliation_candidates_per_claim) {
@@ -64,7 +68,7 @@ pub(super) fn claims<C>(
     claims: &[ExtractedMemory<C>],
     limits: &MemoryLimits,
 ) -> Result<(), String> {
-    if claims.len() > limits.max_memories_per_evidence {
+    if claims.len() > limits.max_memories_per_ingestion {
         return Err("too many extracted memories".into());
     }
     for claim in claims {

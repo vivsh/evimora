@@ -2,7 +2,7 @@ use super::*;
 use evimora::postgres::{EvidenceSubmission, PostgresStore, PostgresStoreError};
 use evimora::{MemoryStore, ReconciliationStore};
 
-fn store(pool: &sqlx::PgPool) -> PostgresStore {
+pub(super) fn store(pool: &sqlx::PgPool) -> PostgresStore {
     PostgresStore::new(
         mool::DbPool::from_pool(pool.clone()),
         MemoryProfile::new(
@@ -16,7 +16,7 @@ fn store(pool: &sqlx::PgPool) -> PostgresStore {
     )
 }
 
-async fn accept(
+pub(super) async fn accept(
     store: &PostgresStore,
     scope: &(String, String),
     key: &str,
@@ -43,10 +43,10 @@ async fn publish_search_and_reconcile() {
         .await
         .unwrap();
     let first = accept(&store, &scope, "one", "I prefer hot tea.").await;
-    let first_ids = manager.ingest(&first).await.unwrap();
-    assert_eq!(first_ids, manager.ingest(&first).await.unwrap());
+    let first_ids = manager.ingest(&first).await.unwrap().memory_ids;
+    assert_eq!(first_ids, manager.ingest(&first).await.unwrap().memory_ids);
     let second = accept(&store, &scope, "two", "I prefer cold tea.").await;
-    let second_ids = manager.ingest(&second).await.unwrap();
+    let second_ids = manager.ingest(&second).await.unwrap().memory_ids;
     manager.reconcile(&scope, &second_ids).await.unwrap();
     let found = manager.search(&scope, "tea").await.unwrap();
     assert_eq!(found.len(), 2);
@@ -91,7 +91,7 @@ async fn stale_snapshot_is_rejected() {
         .await
         .unwrap();
     let first = accept(&store, &scope, "one", "Tea is hot.").await;
-    let ids = manager.ingest(&first).await.unwrap();
+    let ids = manager.ingest(&first).await.unwrap().memory_ids;
     let snapshot = store
         .load_reconciliation(&scope, &ids, &MemoryLimits::default())
         .await
@@ -164,14 +164,20 @@ async fn empty_publication_is_idempotent() {
     let store = store(&pool);
     let scope = ("user".into(), "agent".into());
     let source = accept(&store, &scope, "one", "Hello!").await;
-    assert!(store.publish(&source, &[]).await.unwrap().is_empty());
+    assert!(
+        store
+            .publish(std::slice::from_ref(&source), &[])
+            .await
+            .unwrap()[0]
+            .is_empty()
+    );
     let manager = evimora::MemoryManager::builder(store.clone())
         .memory_extractor(StaticExtractor)
         .embedding_provider(Embedder)
         .build()
         .await
         .unwrap();
-    assert!(manager.ingest(&source).await.unwrap().is_empty());
+    assert!(manager.ingest(&source).await.unwrap().memory_ids.is_empty());
     let state: (bool,) = sqlx::query_as("SELECT processed_at IS NOT NULL FROM evimora_evidence")
         .fetch_one(&pool)
         .await
@@ -214,7 +220,7 @@ async fn deleted_and_changed_sources_are_rejected() {
     let mut changed = source.clone();
     changed.content = "Coffee is cold.".into();
     assert!(matches!(
-        store.publish(&changed, &[]).await,
+        store.publish(std::slice::from_ref(&changed), &[]).await,
         Err(PostgresStoreError::EvidenceKeyConflict)
     ));
     assert!(
@@ -228,7 +234,7 @@ async fn deleted_and_changed_sources_are_rejected() {
     );
     store.delete(&scope, "one").await.unwrap();
     assert!(matches!(
-        store.publish(&source, &[]).await,
+        store.publish(std::slice::from_ref(&source), &[]).await,
         Err(PostgresStoreError::EvidenceNotFound)
     ));
     assert!(store.get(&scope, "one").await.unwrap().is_none());

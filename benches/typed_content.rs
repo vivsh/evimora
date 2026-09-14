@@ -10,10 +10,10 @@ use std::{hint::black_box, time::Instant};
 use vocabulary::*;
 
 const TEXT_OUTPUT: &str = r#"{"memories":[
- {"content":"chloroplast is classified as organelle.","kind":"fact"},
- {"content":"thylakoid is part of chloroplast.","kind":"fact"},
- {"content":"prolonged drought may cause reduced photosynthesis when stomata remain closed.","kind":"fact"},
- {"content":"This chapter discusses plant cells.","kind":"fact"}
+ {"evidence_index":0,"content":"chloroplast is classified as organelle.","kind":"fact"},
+ {"evidence_index":0,"content":"thylakoid is part of chloroplast.","kind":"fact"},
+ {"evidence_index":0,"content":"prolonged drought may cause reduced photosynthesis when stomata remain closed.","kind":"fact"},
+ {"evidence_index":0,"content":"This chapter discusses plant cells.","kind":"fact"}
 ]}"#;
 
 /// Benchmark failures remain structured and abort the report rather than hiding invalid samples.
@@ -47,19 +47,20 @@ async fn main() -> Result<(), BenchError> {
 async fn measure<C: MemoryContent>(output: &'static str) -> Result<serde_json::Value, BenchError> {
     let limits = MemoryLimits::default();
     let contract = ExtractionContract::new::<C>(&limits)?;
-    let claims = contract.decode::<C>(output)?;
+    let claims = contract.decode::<C>(output, &[0], None)?;
     let build = sample(100, || {
         black_box(ExtractionContract::new::<C>(&limits)?);
         Ok(())
     })?;
-    let validation = sample(2_000, || contract.validate(black_box(&claims)))?;
+    let validation = sample(2_000, || contract.validate(black_box(&claims), &[0], None))?;
     let decoding = sample(2_000, || {
-        black_box(contract.decode::<C>(black_box(output))?);
+        black_box(contract.decode::<C>(black_box(output), &[0], None)?);
         Ok(())
     })?;
     let rendering = sample(20_000, || {
         black_box(
             claims
+                .memories
                 .iter()
                 .map(|claim| claim.text().into_owned())
                 .collect::<Vec<_>>(),
@@ -106,7 +107,7 @@ async fn ingest_samples<C: MemoryContent>(
             .build()
             .await?;
         let started = Instant::now();
-        black_box(manager.ingest(&page).await?);
+        black_box(manager.ingest(&page).await?.memory_ids);
         let elapsed = started.elapsed().as_secs_f64() * 1_000_000.0;
         if iteration >= 20 {
             times.push(elapsed);

@@ -39,7 +39,18 @@ impl ExtractionRequest<'_> {
     pub fn decode<C: MemoryContent>(
         &self,
         json: &str,
-    ) -> Result<Vec<ExtractedMemory<C>>, crate::ContentError> {
-        self.contract.decode(json)
+    ) -> Result<crate::Extraction<C>, crate::ContentError> {
+        self.contract
+            .decode(json, self.extract_indices, self.summary_max_bytes)
+    }
+
+    /// Projects eligible source indices and summary requirements into the provider schema.
+    /// This copies schema JSON but does not compile a new validator or retain a cache.
+    pub fn schema(&self) -> serde_json::Value {
+        super::operation::schema(
+            self.contract.schema(),
+            self.extract_indices,
+            self.summary_max_bytes,
+        )
     }
 }

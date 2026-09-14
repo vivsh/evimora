@@ -8,7 +8,7 @@ use thiserror::Error;
 pub struct Memory<Id, SourceId, Content = String> {
     /// Store-native durable claim identity; the PostgreSQL default uses UUIDv7.
     pub id: Id,
-    /// Single evidence item from which the claim was derived.
+    /// Sole lifecycle owner; neighboring evidence may have supplied extraction context.
     pub evidence_id: SourceId,
     /// Stable position in the extractor output.
     pub position: u32,
@@ -382,10 +382,12 @@ pub struct SearchResult<Id, SourceId, Content = String> {
 /// Limits applied before and after provider calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryLimits {
-    /// Maximum accepted evidence bytes.
-    pub max_evidence_bytes: usize,
+    /// Maximum combined source-text UTF-8 bytes in one ingestion.
+    pub max_ingestion_bytes: usize,
+    /// Maximum ordered evidence items in one ingestion.
+    pub max_evidences_per_ingestion: usize,
     /// Maximum claims accepted from one extraction.
-    pub max_memories_per_evidence: usize,
+    pub max_memories_per_ingestion: usize,
     /// Hard UTF-8 byte limit for one claim.
     pub max_memory_bytes: usize,
     /// Prompt-level extractor token target.
@@ -409,8 +411,9 @@ pub struct MemoryLimits {
 impl Default for MemoryLimits {
     fn default() -> Self {
         Self {
-            max_evidence_bytes: 128 * 1024,
-            max_memories_per_evidence: 64,
+            max_ingestion_bytes: 128 * 1024,
+            max_evidences_per_ingestion: 64,
+            max_memories_per_ingestion: 64,
             max_memory_bytes: 2 * 1024,
             memory_token_target: 160,
             max_entities_per_memory: 32,

@@ -33,15 +33,37 @@ impl ProviderError {
 #[derive(Debug, Clone)]
 pub struct ExtractionRequest<'a> {
     /// Immutable schema and compatibility contract for this operation.
-    pub contract: &'a crate::ExtractionContract,
-    /// Normalized textual evidence.
-    pub evidence: String,
-    /// Time anchoring relative language in the evidence.
-    pub observed_at: DateTime<Utc>,
+    pub(crate) contract: &'a crate::ExtractionContract,
+    /// Ordered evidence context; source indices refer to this original slice.
+    pub evidences: &'a [ExtractionEvidence<'a>],
+    /// Indices eligible for new claims; other evidence is context only.
+    pub extract_indices: &'a [usize],
+    /// Optional hard UTF-8 byte limit for a required, caller-owned batch summary.
+    pub summary_max_bytes: Option<usize>,
     /// Maximum claims accepted by Evimora.
     pub max_memories: usize,
     /// Target size of one concise claim.
     pub memory_token_target: u32,
+}
+
+/// Borrowed normalized source context; database identities remain in the store.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractionEvidence<'a> {
+    /// Source text, with caller-supplied speaker/context attribution when needed.
+    pub content: &'a str,
+    /// This source's observation anchor for relative temporal language.
+    pub observed_at: DateTime<Utc>,
+}
+
+/// Complete provider output; the summary describes evidence, not persisted claims.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Extraction<Content = String> {
+    /// Claims in extractor order, each attributed to one eligible source.
+    pub memories: Vec<ExtractedMemory<Content>>,
+    /// Transient plain text owned by the caller; never persisted or embedded by Evimora.
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 /// One canonical entity emitted by extraction.
@@ -66,6 +88,8 @@ pub struct ExtractedEntity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractedMemory<Content = String> {
+    /// Owning source's index in the request, not exhaustive supporting provenance.
+    pub evidence_index: usize,
     /// Authoritative content; Rust derives its independently understandable text.
     pub content: Content,
     /// Authoritative entities, confirmed empty entities, or omitted analysis.
@@ -102,17 +126,19 @@ pub struct EmbeddingProfile {
     pub document_format_revision: String,
 }
 
-/// Extracts all durable claims and optionally their entities in one LLM call.
+/// Extracts a complete claim batch and optional evidence summary in one provider invocation.
 #[async_trait]
 pub trait MemoryExtractor<Content: crate::MemoryContent = String>: Send + Sync {
     /// Stable extractor revision recorded with accepted evidence.
     fn revision(&self) -> &str;
 
-    /// Produces zero or more evidence-supported claims in source order.
+    /// Reads all evidence as context and emits claims only for `extract_indices`.
+    /// Empty eligibility permits summary-only work but no claims. Use the request schema
+    /// and decoder; invalid ownership, content or summary fails the entire ingestion.
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory<Content>>, ProviderError>;
+    ) -> Result<Extraction<Content>, ProviderError>;
 }
 
 /// Generates embeddings for claim documents and retrieval queries.

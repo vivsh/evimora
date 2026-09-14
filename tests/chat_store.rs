@@ -7,7 +7,7 @@ use evimora::*;
 use store::{ChatStore, Message, StoreError};
 
 async fn manager(source: Message) -> MemoryManager<ChatStore> {
-    MemoryManager::builder(ChatStore::new(source))
+    MemoryManager::builder(ChatStore::new(vec![source]))
         .memory_extractor(providers::SentenceExtractor)
         .embedding_provider(providers::FixtureEmbedder)
         .build()
@@ -35,9 +35,16 @@ async fn mixed_native_keys_roundtrip() {
         "Vivek likes tea. Vivek prefers aisle seats.",
     );
     let memory = manager(message.clone()).await;
-    let ids = memory.ingest(&message).await.expect("publication");
+    let ids = memory
+        .ingest(&message)
+        .await
+        .expect("publication")
+        .memory_ids;
     assert_eq!(ids, ["claim:-42:0", "claim:-42:1"]);
-    assert_eq!(memory.ingest(&message).await.expect("retry"), ids);
+    assert_eq!(
+        memory.ingest(&message).await.expect("retry").memory_ids,
+        ids
+    );
     let found = memory
         .search_with(&message.conversation_id, lexical_query())
         .await
@@ -73,12 +80,12 @@ async fn obsolete_application_message_is_rejected() {
 #[tokio::test]
 async fn empty_completion_survives_different_retry_output() {
     let source = Message::new(42, uuid::Uuid::now_v7(), "Hello.");
-    let store = ChatStore::new(source.clone());
+    let store = ChatStore::new(vec![source.clone()]);
     assert!(
         store
-            .publish(&source, &[])
+            .publish(std::slice::from_ref(&source), &[])
             .await
-            .expect("empty publication")
+            .expect("empty publication")[0]
             .is_empty()
     );
     let memory = MemoryManager::builder(store)
@@ -87,7 +94,14 @@ async fn empty_completion_survives_different_retry_output() {
         .build()
         .await
         .expect("configuration");
-    assert!(memory.ingest(&source).await.expect("retry").is_empty());
+    assert!(
+        memory
+            .ingest(&source)
+            .await
+            .expect("retry")
+            .memory_ids
+            .is_empty()
+    );
 }
 
 /// A narrow fixture store explicitly refuses semantic search instead of pretending to support it.

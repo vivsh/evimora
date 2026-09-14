@@ -10,20 +10,29 @@ impl MemoryExtractor for SentenceExtractor {
     async fn extract(
         &self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Vec<ExtractedMemory>, ProviderError> {
-        Ok(request
-            .evidence
-            .split('.')
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(|text| ExtractedMemory {
-                content: text.to_owned(),
-                entities: Some(Vec::new()),
-                kind: MemoryKind::Fact,
-                temporal: TemporalMetadata::default(),
-                metadata: serde_json::json!({}),
-            })
-            .collect())
+    ) -> Result<evimora::Extraction, ProviderError> {
+        Ok(evimora::Extraction {
+            memories: request
+                .extract_indices
+                .iter()
+                .flat_map(|&index| {
+                    request.evidences[index]
+                        .content
+                        .split('.')
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(move |text| ExtractedMemory {
+                            evidence_index: index,
+                            content: text.to_owned(),
+                            entities: Some(Vec::new()),
+                            kind: MemoryKind::Fact,
+                            temporal: TemporalMetadata::default(),
+                            metadata: serde_json::json!({}),
+                        })
+                })
+                .collect(),
+            summary: None,
+        })
     }
 }
 

@@ -54,8 +54,8 @@ pub const PASSAGE: &str = "A chloroplast is an organelle. A thylakoid is part of
 
 /// Fixed schema-valid provider response used to demonstrate plumbing, not extraction accuracy.
 pub const OUTPUT: &str = r#"{"memories":[
-  {"content":{"type":"IsA","value":{"subject":"chloroplast","class":"organelle"}},"kind":"fact"},
-  {"content":{"type":"PartOf","value":{"part":"thylakoid","whole":"chloroplast"}},"kind":"fact"},
-  {"content":{"type":"Causes","value":{"cause":"prolonged drought","effect":"reduced photosynthesis","condition":"stomata remain closed","tentative":true}},"kind":"fact"},
-  {"content":{"type":"Text","value":"This chapter discusses plant cells."},"kind":"fact"}
+  {"evidence_index":0,"content":{"type":"IsA","value":{"subject":"chloroplast","class":"organelle"}},"kind":"fact"},
+  {"evidence_index":0,"content":{"type":"PartOf","value":{"part":"thylakoid","whole":"chloroplast"}},"kind":"fact"},
+  {"evidence_index":0,"content":{"type":"Causes","value":{"cause":"prolonged drought","effect":"reduced photosynthesis","condition":"stomata remain closed","tentative":true}},"kind":"fact"},
+  {"evidence_index":0,"content":{"type":"Text","value":"This chapter discusses plant cells."},"kind":"fact"}
 ]}"#;

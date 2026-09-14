@@ -21,7 +21,7 @@ impl<S: ReconciliationStore> MemoryManager<S> {
             return Ok(());
         }
         let ids = memory_ids.iter().collect::<BTreeSet<_>>();
-        if ids.len() != memory_ids.len() || ids.len() > self.limits.max_memories_per_evidence {
+        if ids.len() != memory_ids.len() || ids.len() > self.limits.max_memories_per_ingestion {
             return Err(MemoryManagerError::InvalidInput(
                 "duplicate or excessive reconciliation IDs".into(),
             ));

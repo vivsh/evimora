@@ -88,6 +88,18 @@ pub enum ContentError {
     /// Serialized payload or rendered text exceeds the configured byte bound.
     #[error("empty or oversized memory content")]
     SizeLimit,
+    /// A claim refers to a source outside the operation's eligible input indices.
+    #[error("claim references an ineligible evidence index")]
+    EvidenceReference,
+    /// An explicitly requested summary was omitted or blank.
+    #[error("a nonblank evidence summary is required")]
+    SummaryRequired,
+    /// A provider returned a summary when none was requested.
+    #[error("evidence summary was not requested")]
+    SummaryUnexpected,
+    /// A summary or its requested bound violates the UTF-8 byte constraint.
+    #[error("invalid or exceeded evidence summary byte limit")]
+    SummarySize,
 }
 
 /// Canonicalizes object key order without changing array order or string content.

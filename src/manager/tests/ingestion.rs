@@ -19,9 +19,16 @@ async fn roundtrip<Id: Clone + Ord + Debug + std::fmt::Display + Send + Sync + '
         id: id.clone(),
         content: "Vivek prefers local embeddings.".into(),
     };
-    let first = manager.ingest(&message).await.expect("published");
+    let first = manager
+        .ingest(&message)
+        .await
+        .expect("published")
+        .memory_ids;
     assert_eq!(first, vec![id.clone()]);
-    assert_eq!(manager.ingest(&message).await.expect("retry"), first);
+    assert_eq!(
+        manager.ingest(&message).await.expect("retry").memory_ids,
+        first
+    );
     let results = manager.search(&id, "preference").await.expect("search");
     assert_eq!(results[0].memory.id, id);
     assert_eq!(results[0].memory.evidence_id, message.id);
@@ -68,6 +75,7 @@ async fn empty_extraction_is_published() {
             })
             .await
             .expect("published")
+            .memory_ids
             .is_empty()
     );
     assert!(rows.lock().expect("fixture lock").contains_key(&5));

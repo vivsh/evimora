@@ -22,6 +22,8 @@ use crate::{
 
 mod embedded;
 mod error;
+mod ingestion;
+mod lifecycle;
 pub use error::PostgresStoreError;
 mod records;
 pub(crate) use records::memory_from_row;
@@ -68,22 +70,10 @@ impl MemoryRepository {
         &self,
         row: EvidenceRow,
     ) -> Result<(EvidenceRow, bool), PostgresStoreError> {
-        let table = EvidenceRow::table();
-        let mut pool = self.pool.clone();
-        let rows = [row.clone()];
-        let inserted = db::from(&table)
-            .insert_many(&rows)
-            .ignore_conflicts_on((&table.user_key, &table.agent_key, &table.evidence_key))
-            .exec(&mut pool)
-            .await?;
-        let stored = self
-            .evidence_row(&row.user_key, &row.agent_key, &row.evidence_key)
-            .await?
-            .ok_or(PostgresStoreError::EvidenceNotFound)?;
-        if stored.content_hash != row.content_hash {
-            return Err(PostgresStoreError::EvidenceKeyConflict);
-        }
-        Ok((stored, inserted == 1))
+        let mut transaction = self.pool.begin().await?;
+        let result = Self::accept_evidence_in(&mut transaction, row).await?;
+        transaction.commit().await?;
+        Ok(result)
     }
 
     /// Loads one scoped evidence row by its application key.
@@ -163,45 +153,15 @@ impl MemoryRepository {
         evidence_key: &str,
         max_projection_nodes: u32,
     ) -> Result<(), PostgresStoreError> {
-        let evidence = self
-            .evidence_row(user_key, agent_key, evidence_key)
-            .await?
-            .ok_or(PostgresStoreError::EvidenceNotFound)?;
-        let table = EvidenceRow::table();
         let mut transaction = self.pool.begin().await?;
-        ensure_scope(&mut transaction, &evidence).await?;
-        let evidence = lock_evidence(&mut transaction, evidence.id).await?;
-        let seed_ids = load_memories_for_evidence(&mut transaction, evidence.id)
-            .await?
-            .into_iter()
-            .map(|memory| memory.id)
-            .collect::<Vec<_>>();
-        let neighbourhood = relation_neighbourhood(
+        Self::delete_evidence_in(
             &mut transaction,
             user_key,
             agent_key,
-            &seed_ids,
-            max_projection_nodes.saturating_add(1),
+            evidence_key,
+            max_projection_nodes,
         )
         .await?;
-        let advance = increment_scope_revision(&mut transaction, &evidence).await?;
-        let deleted = db::from(&table)
-            .filter(table.id.eq(db::val(evidence.id)))
-            .delete()
-            .exec(&mut transaction)
-            .await?;
-        if deleted == 0 {
-            return Err(PostgresStoreError::EvidenceNotFound);
-        }
-        if neighbourhood.len() <= max_projection_nodes as usize && !advance.was_pending {
-            recompute_projection_ids(&mut transaction, &neighbourhood).await?;
-            mark_projection_current(
-                &mut transaction,
-                (&evidence.user_key, &evidence.agent_key),
-                advance.revision,
-            )
-            .await?;
-        }
         transaction.commit().await?;
         Ok(())
     }
