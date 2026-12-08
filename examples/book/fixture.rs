@@ -44,8 +44,8 @@ pub enum FixtureError {
     /// Source identity or immutable content changed.
     #[error("source does not match the fixture page")]
     Source,
-    /// Only simple, unversioned lexical queries are supported.
-    #[error("fixture store only supports simple lexical retrieval")]
+    /// Unsupported search or inventory options, including creation-time sorting.
+    #[error("unsupported search or inventory options for this fixture")]
     Unsupported,
     /// An earlier panic poisoned this fixture's mutex.
     #[error("fixture publication lock is poisoned")]
@@ -61,7 +61,45 @@ impl<C: MemoryContent> MemoryStore for FixtureStore<C> {
     type Scope = ();
     type EvidenceId = i64;
     type MemoryId = usize;
+    type Cursor = usize;
     type Error = FixtureError;
+    /// Lists by immutable source-local ID; claim creation-time sorts are unsupported.
+    async fn list(
+        &self,
+        _: &(),
+        request: &ListRequest<usize>,
+    ) -> Result<MemoryPage<Memory<usize, i64, C>, usize>, FixtureError> {
+        request.validate().map_err(|_| FixtureError::Unsupported)?;
+        if matches!(
+            request.sort,
+            MemorySort::CreatedAtAsc | MemorySort::CreatedAtDesc
+        ) {
+            return Err(FixtureError::Unsupported);
+        }
+        let memories = self.memories.lock().map_err(|_| FixtureError::Lock)?;
+        let mut matches = memories
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(id, _)| {
+                request.after.is_none_or(|cursor| match request.sort {
+                    MemorySort::IdDesc => *id < cursor,
+                    _ => *id > cursor,
+                })
+            })
+            .collect::<Vec<_>>();
+        if request.sort == MemorySort::IdDesc {
+            matches.reverse();
+        }
+        let mut matches = matches.into_iter();
+        let items = matches
+            .by_ref()
+            .take(request.limit)
+            .map(|(id, m)| inventory_memory(self.page.id, id, m))
+            .collect::<Vec<_>>();
+        let next_cursor = matches.next().and_then(|_| items.last().map(|m| m.id));
+        Ok(MemoryPage { items, next_cursor })
+    }
     async fn validate(
         &self,
         _: &EmbeddingProfile,
@@ -133,6 +171,24 @@ impl<C: MemoryContent> MemoryStore for FixtureStore<C> {
                 conflicts: vec![],
             })
             .collect())
+    }
+}
+
+/// Converts a stored fixture claim into the same typed inventory value in either ordering.
+fn inventory_memory<C: MemoryContent>(
+    evidence_id: i64,
+    id: usize,
+    m: &PreparedMemory<C>,
+) -> Memory<usize, i64, C> {
+    Memory {
+        id,
+        evidence_id,
+        position: id as u32,
+        content: m.claim.content.clone(),
+        kind: m.claim.kind,
+        temporal: m.claim.temporal.clone(),
+        metadata: m.claim.metadata.clone(),
+        stale: false,
     }
 }
 

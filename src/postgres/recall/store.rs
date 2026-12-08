@@ -397,13 +397,13 @@ pub enum RecallStoreError {
     Database(#[from] db::DbError),
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, db::Record)]
 struct ClaimedEvent {
     id: Uuid,
     memory_id: Uuid,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, db::Record)]
 struct AggregateRow {
     memory_id: Uuid,
     user_key: String,

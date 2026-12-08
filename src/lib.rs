@@ -9,10 +9,12 @@ mod providers;
 mod recall;
 mod storage;
 
-pub use manager::{Ingest, Ingestion, MemoryManager, MemoryManagerBuilder, MemoryManagerError};
+pub use manager::{
+    Ingest, Ingestion, MemoryManager, MemoryManagerBuilder, MemoryManagerError, Preview,
+};
 pub use storage::{
-    Evidence, MemoryStore, PreparedMemory, PreparedSearch, ReconciliationSnapshot,
-    ReconciliationStore,
+    Evidence, ListRequest, MemoryPage, MemorySort, MemoryStore, PreparedMemory, PreparedSearch,
+    PreviewStore, ReconciliationSnapshot, ReconciliationStore, ResolvedEvidence,
 };
 
 /// Deterministic, backend-neutral selection and rendering of retrieved claims.

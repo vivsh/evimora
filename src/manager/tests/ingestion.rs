@@ -30,6 +30,21 @@ async fn roundtrip<Id: Clone + Ord + Debug + std::fmt::Display + Send + Sync + '
         first
     );
     let results = manager.search(&id, "preference").await.expect("search");
+    let page = manager
+        .list(&id, crate::ListRequest::new().limit(1))
+        .await
+        .expect("list");
+    assert_eq!(page.items[0].id, id);
+    assert_eq!(page.items[0].evidence_id, message.id);
+    assert!(page.next_cursor.is_none());
+    assert!(
+        manager
+            .list(&id, crate::ListRequest::new().after(id.clone()))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
     assert_eq!(results[0].memory.id, id);
     assert_eq!(results[0].memory.evidence_id, message.id);
     let context = crate::context::ContextAssembler::compact()

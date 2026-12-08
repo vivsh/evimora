@@ -11,7 +11,15 @@ impl MemoryStore for Store {
     type Scope = i64;
     type EvidenceId = i64;
     type MemoryId = String;
+    type Cursor = String;
     type Error = TestError;
+    async fn list(
+        &self,
+        _: &i64,
+        _: &ListRequest<String>,
+    ) -> Result<MemoryPage<Memory<String, i64>, String>, TestError> {
+        Err(TestError)
+    }
     async fn validate(
         &self,
         _: &EmbeddingProfile,

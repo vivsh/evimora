@@ -9,6 +9,8 @@ use crate::{
 };
 use chrono::Utc;
 
+mod preview;
+
 /// Ready-made PostgreSQL store over the existing migrated Evimora schema.
 /// Applications own scheduling and leases; storage uses only short atomic transactions.
 #[derive(Clone)]
@@ -61,19 +63,7 @@ impl<Content: crate::MemoryContent> PostgresStore<Content> {
         scope: &(String, String),
         submission: EvidenceSubmission,
     ) -> Result<EvidenceRow, PostgresStoreError> {
-        if scope.0.trim().is_empty()
-            || scope.1.trim().is_empty()
-            || scope.0.len() > 512
-            || scope.1.len() > 512
-            || submission.evidence_key.trim().is_empty()
-            || submission.evidence_key.len() > 512
-            || submission.content.trim().is_empty()
-            || !submission.metadata.is_object()
-        {
-            return Err(PostgresStoreError::InvalidInput(
-                "invalid scope, evidence key, content or metadata".into(),
-            ));
-        }
+        submission.validate(scope)?;
         let now = Utc::now();
         Ok(EvidenceRow {
             id: EvidenceId::new().as_uuid(),
@@ -83,7 +73,9 @@ impl<Content: crate::MemoryContent> PostgresStore<Content> {
             content_hash: super::repository::sha256(&submission.content),
             content: submission.content,
             metadata: submission.metadata,
-            observed_at: submission.observed_at.unwrap_or(now),
+            observed_at: super::evidence::postgres_observed_at(
+                submission.observed_at.unwrap_or(now),
+            )?,
             created_at: now,
             processed_at: None,
             extractor_revision: self.profile.extractor_revision.clone(),
@@ -189,21 +181,27 @@ impl<Content: crate::MemoryContent> MemoryStore for PostgresStore<Content> {
     type Scope = (String, String);
     type EvidenceId = EvidenceId;
     type MemoryId = MemoryId;
+    type Cursor = super::MemoryCursor;
     type Error = PostgresStoreError;
+
+    /// Lists individual claims by ID or creation time, with exclusive keyset continuation.
+    /// Includes non-current claims; no cross-page snapshot or commit ordering is implied.
+    async fn list(
+        &self,
+        scope: &Self::Scope,
+        request: &crate::ListRequest<Self::Cursor>,
+    ) -> Result<
+        crate::MemoryPage<crate::Memory<MemoryId, EvidenceId, Content>, Self::Cursor>,
+        Self::Error,
+    > {
+        self.repository.list(scope, request).await
+    }
 
     async fn validate(
         &self,
         profile: &EmbeddingProfile,
         content: &crate::ContentProfile,
     ) -> Result<(), Self::Error> {
-        if self.profile.schema_version != 4
-            || &self.profile.content != content
-            || content != &crate::ContentProfile::of::<Content>()?
-        {
-            return Err(PostgresStoreError::Content(
-                crate::ContentError::ProfileMismatch,
-            ));
-        }
         if self.profile.embedding_model != profile.model
             || self.profile.embedding_revision != profile.revision
             || usize::try_from(self.profile.embedding_dimensions).ok() != Some(profile.dimensions)
@@ -213,31 +211,7 @@ impl<Content: crate::MemoryContent> MemoryStore for PostgresStore<Content> {
                 "configured embedding profile mismatch".into(),
             ));
         }
-        let stored = self.repository.profile().await?;
-        if stored.content_schema_id != content.schema_id
-            || stored.content_revision != content.revision
-            || stored.content_schema_hash != super::schema::schema_hash_hex(&content.schema_hash)
-        {
-            return Err(PostgresStoreError::Content(
-                crate::ContentError::ProfileMismatch,
-            ));
-        }
-        if stored.schema_version != self.profile.schema_version
-            || stored.derived_index_revision != self.profile.derived_index_revision
-            || stored.embedding_model != profile.model
-            || stored.embedding_revision != profile.revision
-            || usize::try_from(stored.embedding_dimensions).ok() != Some(profile.dimensions)
-            || stored.document_format_revision != profile.document_format_revision
-            || stored.distance_metric != "cosine"
-            || stored.text_search_configuration != self.profile.text_search_configuration
-            || stored.extractor_revision != self.profile.extractor_revision
-            || stored.reconciler_revision != self.profile.reconciler_revision
-        {
-            return Err(PostgresStoreError::InvalidStoredData(
-                "embedding or schema profile mismatch".into(),
-            ));
-        }
-        Ok(())
+        self.validate_profile(content).await
     }
 
     async fn load_ingestions(

@@ -1,4 +1,5 @@
-use std::str::FromStr;
+#[path = "../../../../tests/support/postgres.rs"]
+mod postgres;
 
 use mool as db;
 use serde_json::Value as JsonValue;
@@ -12,10 +13,9 @@ const FIXTURE_AGENT: &str = "relation-work-agent";
 #[tokio::test]
 #[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with PostgreSQL 17"]
 async fn recursive_edge_sentinel_bounds_executor_work() {
-    let (sqlx_pool, schema_name) = relation_test_pool().await;
-    create_relation_tables(&sqlx_pool).await;
-    seed_reverse_chain(&sqlx_pool, 5_000).await;
-    let mut pool = db::DbPool::from_pool(sqlx_pool.clone());
+    let (mut pool, schema_name) = relation_test_pool().await;
+    create_relation_tables(&pool).await;
+    seed_reverse_chain(&pool, 5_000).await;
     let edge_limit = relation_query_limit(1);
     let ids = vec![Uuid::from_u128(1)];
     let relations = bound_relation_query(RELATION_NEIGHBOURHOOD_SQL, ids.clone(), edge_limit)
@@ -35,8 +35,7 @@ async fn recursive_edge_sentinel_bounds_executor_work() {
         recursive_rows <= edge_limit as u64 * 2 + 1,
         "recursive union produced {recursive_rows} rows for edge sentinel {edge_limit}"
     );
-    drop(pool);
-    execute_sql(&sqlx_pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
+    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
 
 /// Binds the production relation statement for behavior and plan inspection.
@@ -71,30 +70,25 @@ fn find_plan_node<'a>(plan: &'a JsonValue, node_type: &str) -> Option<&'a JsonVa
 }
 
 /// Creates an isolated schema so the executor fixture cannot affect application data.
-async fn relation_test_pool() -> (sqlx::PgPool, String) {
+async fn relation_test_pool() -> (db::DbPool, String) {
     let database_url = std::env::var("MEMORY_POSTGRES_DATABASE_URL")
         .expect("MEMORY_POSTGRES_DATABASE_URL must select an isolated test database");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
+    let admin = postgres::connect(&database_url, 1, &[]).await.unwrap();
     let schema = format!("evimora_relation_work_{}", Uuid::now_v7().simple());
     execute_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
     drop(admin);
-    let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
-        .unwrap()
-        .options([("search_path", format!("{schema},public"))]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = postgres::connect(
+        &database_url,
+        1,
+        &[("search_path", &format!("{schema},public"))],
+    )
+    .await
+    .unwrap();
     (pool, schema)
 }
 
 /// Creates only the columns and indexes used by recursive relation hydration.
-async fn create_relation_tables(pool: &sqlx::PgPool) {
+async fn create_relation_tables(pool: &db::DbPool) {
     execute_sql(
         pool,
         "CREATE TABLE evimora_memories (\
@@ -120,38 +114,38 @@ async fn create_relation_tables(pool: &sqlx::PgPool) {
 }
 
 /// Seeds a long chain with the farthest relations first in physical order.
-async fn seed_reverse_chain(pool: &sqlx::PgPool, edge_count: i32) {
-    sqlx::query(
+async fn seed_reverse_chain(pool: &db::DbPool, edge_count: i32) {
+    db::query(
         "INSERT INTO evimora_memories (id, user_key, agent_key, stale) \
          SELECT ('00000000-0000-0000-0000-' || lpad(node::TEXT, 12, '0'))::UUID, \
-                $2, $3, FALSE \
-         FROM generate_series(1, $1 + 1) AS node",
+                :user_key, :agent_key, FALSE \
+         FROM generate_series(1, :edge_count + 1) AS node",
     )
-    .bind(edge_count)
-    .bind(FIXTURE_USER)
-    .bind(FIXTURE_AGENT)
-    .execute(pool)
+    .bind("edge_count", edge_count)
+    .bind("user_key", FIXTURE_USER)
+    .bind("agent_key", FIXTURE_AGENT)
+    .execute(&mut pool.clone())
     .await
     .unwrap();
-    sqlx::query(
+    db::query(
         "INSERT INTO evimora_relations \
          (from_memory_id, to_memory_id, user_key, agent_key, origin_evidence_id, \
           kind, effective_at, reconciler_revision, created_at) \
          SELECT ('00000000-0000-0000-0000-' || lpad(edge::TEXT, 12, '0'))::UUID, \
                 ('00000000-0000-0000-0000-' || lpad((edge + 1)::TEXT, 12, '0'))::UUID, \
-                $2, $3, '00000000-0000-0000-0000-000000000001'::UUID, \
+                :user_key, :agent_key, '00000000-0000-0000-0000-000000000001'::UUID, \
                 'corroborates', NULL, 'fixture', now() \
-         FROM generate_series($1, 1, -1) AS edge",
+         FROM generate_series(:edge_count, 1, -1) AS edge",
     )
-    .bind(edge_count)
-    .bind(FIXTURE_USER)
-    .bind(FIXTURE_AGENT)
-    .execute(pool)
+    .bind("edge_count", edge_count)
+    .bind("user_key", FIXTURE_USER)
+    .bind("agent_key", FIXTURE_AGENT)
+    .execute(&mut pool.clone())
     .await
     .unwrap();
 }
 
 /// Executes one fixture DDL statement.
-async fn execute_sql(pool: &sqlx::PgPool, sql: &str) {
-    sqlx::query(sql).execute(pool).await.unwrap();
+async fn execute_sql(pool: &db::DbPool, sql: &str) {
+    db::query(sql).execute(&mut pool.clone()).await.unwrap();
 }

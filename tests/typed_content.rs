@@ -86,7 +86,15 @@ impl<Id: Clone + Debug + Ord + Send + Sync, C: MemoryContent> MemoryStore for St
     type Scope = Id;
     type EvidenceId = Id;
     type MemoryId = usize;
+    type Cursor = usize;
     type Error = StoreError;
+    async fn list(
+        &self,
+        _: &Id,
+        _: &ListRequest<usize>,
+    ) -> Result<MemoryPage<Memory<usize, Id, C>, usize>, StoreError> {
+        Err(StoreError)
+    }
     async fn validate(
         &self,
         _: &EmbeddingProfile,

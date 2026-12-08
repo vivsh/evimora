@@ -1,7 +1,5 @@
 //! Provider-free, deterministic Evimora retrieval baseline.
 
-use std::str::FromStr;
-
 use async_trait::async_trait;
 use evimora::MemoryManager;
 use evimora::postgres::PostgresStore;
@@ -10,9 +8,9 @@ use evimora::{
     Embedding, EmbeddingProfile, EmbeddingProvider, ExtractedMemory, ExtractionRequest,
     MemoryExtractor, MemoryKind, MemoryLimits, ProviderError, TemporalMetadata,
 };
+use mool as db;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::{
     EvaluationDataset, EvaluationError, EvaluationRun, EvaluationRunner, RetrievalScore,
@@ -112,7 +110,7 @@ async fn execute(
 }
 
 async fn baseline_manager(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
 ) -> Result<MemoryManager<PostgresStore>, EvaluationError> {
     let limits = MemoryLimits {
         max_ingestion_bytes: 4 * 1024 * 1024,
@@ -121,15 +119,14 @@ async fn baseline_manager(
         max_reconciliation_group: 1_000,
         ..MemoryLimits::default()
     };
-    Ok(MemoryManager::builder(PostgresStore::new(
-        mool::DbPool::from_pool(pool.clone()),
-        memory_profile(),
-    ))
-    .memory_extractor(BaselineExtractor)
-    .embedding_provider(HashEmbedder)
-    .limits(limits)
-    .build()
-    .await?)
+    Ok(
+        MemoryManager::builder(PostgresStore::new(pool.clone(), memory_profile()))
+            .memory_extractor(BaselineExtractor)
+            .embedding_provider(HashEmbedder)
+            .limits(limits)
+            .build()
+            .await?,
+    )
 }
 
 struct BaselineExtractor;
@@ -241,20 +238,21 @@ fn provider_error(message: impl Into<String>) -> ProviderError {
 }
 
 struct EvaluationDatabase {
-    admin: sqlx::PgPool,
-    pool: sqlx::PgPool,
+    admin: db::DbPool,
+    pool: db::DbPool,
     schema: String,
 }
 
 impl EvaluationDatabase {
     async fn create(database_url: &str) -> Result<Self, EvaluationError> {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(database_url)
-            .await?;
+        let mut conf = db::DbConf::from_url(database_url)?;
+        conf.min_connections = 0;
+        conf.max_connections = 1;
+        conf.lazy = false;
+        let mut admin = db::DbPool::from_conf(&conf).await?;
         let schema = format!("evimora_eval_{}", uuid::Uuid::now_v7().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
+        db::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&mut admin)
             .await?;
         match prepare_pool(database_url, &schema).await {
             Ok(pool) => Ok(Self {
@@ -264,60 +262,57 @@ impl EvaluationDatabase {
             }),
             Err(error) => {
                 drop_schema(&admin, &schema).await;
-                admin.close().await;
                 Err(error)
             }
         }
     }
 
-    async fn cleanup(self) -> Result<(), EvaluationError> {
-        self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
+    async fn cleanup(mut self) -> Result<(), EvaluationError> {
+        drop(self.pool);
+        db::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(&mut self.admin)
             .await?;
-        self.admin.close().await;
         Ok(())
     }
 
     async fn postgres_version(&self) -> Result<String, EvaluationError> {
-        Ok(sqlx::query_scalar("SELECT version()")
-            .fetch_one(&self.pool)
+        Ok(db::query("SELECT version()")
+            .scalar(&mut self.pool.clone())
             .await?)
     }
 
     async fn pgvector_version(&self) -> Result<String, EvaluationError> {
         Ok(
-            sqlx::query_scalar("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
-                .fetch_one(&self.pool)
+            db::query("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+                .scalar(&mut self.pool.clone())
                 .await?,
         )
     }
 }
 
-async fn prepare_pool(database_url: &str, schema: &str) -> Result<sqlx::PgPool, EvaluationError> {
-    let options = PgConnectOptions::from_str(database_url)
-        .map_err(|error| configuration(error.to_string()))?
-        .options([("search_path", format!("{schema},public"))]);
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options)
-        .await?;
-    if let Err(error) = apply_migration(&pool).await {
-        pool.close().await;
-        return Err(error);
-    }
+async fn prepare_pool(database_url: &str, schema: &str) -> Result<db::DbPool, EvaluationError> {
+    let mut conf = db::DbConf::from_url(database_url)?;
+    let mut url = url::Url::parse(&conf.url).map_err(|error| configuration(error.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("options[search_path]", &format!("{schema},public"));
+    conf.url = url.into();
+    conf.min_connections = 0;
+    conf.max_connections = 8;
+    conf.lazy = false;
+    let mut pool = db::DbPool::from_conf(&conf).await?;
+    apply_migration(&mut pool).await?;
     Ok(pool)
 }
 
-async fn drop_schema(admin: &sqlx::PgPool, schema: &str) {
-    let _ = sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(admin)
+async fn drop_schema(admin: &db::DbPool, schema: &str) {
+    let _ = db::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&mut admin.clone())
         .await;
 }
 
-async fn apply_migration(pool: &sqlx::PgPool) -> Result<(), EvaluationError> {
+async fn apply_migration(pool: &mut db::DbPool) -> Result<(), EvaluationError> {
     for statement in migration_sql()? {
-        sqlx::query(&statement).execute(pool).await?;
+        db::query(&statement).execute(pool).await?;
     }
     Ok(())
 }

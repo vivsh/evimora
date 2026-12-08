@@ -9,10 +9,17 @@ mod typed;
 #[path = "memory_postgres_live/batch.rs"]
 mod batch;
 
+#[path = "memory_postgres_live/listing.rs"]
+mod listing;
+#[path = "memory_postgres_live/preview.rs"]
+mod preview;
 #[path = "memory_postgres_live/transactions.rs"]
 mod transactions;
 
-use std::str::FromStr;
+#[path = "support/postgres.rs"]
+mod postgres;
+
+use mool as db;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -272,12 +279,12 @@ impl MemoryExtractor for BlockingExtractor {
 #[tokio::test]
 #[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with pgvector installed"]
 async fn evidence_pipeline_executes_on_live_postgres() {
-    let (sqlx_pool, schema_name) = test_database().await;
+    let (pool, schema_name) = test_database().await;
     let calls = Arc::new(AtomicUsize::new(0));
-    let manager = test_manager(&sqlx_pool, &calls).await;
+    let manager = test_manager(&pool, &calls).await;
     exercise_pipeline(&manager, &calls).await;
     drop(manager);
-    execute_sql(&sqlx_pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
+    execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
 
 /// Verifies effective supersession, historical resolution, and stale-superseder reactivation.
@@ -418,8 +425,19 @@ async fn current_retrieval_specialized_indexes_are_plannable() {
         "The user likes tea.",
     )
     .await;
+    let database_url = std::env::var("MEMORY_POSTGRES_DATABASE_URL").unwrap();
+    let planner = postgres::connect(
+        &database_url,
+        1,
+        &[
+            ("search_path", &format!("{schema_name},public")),
+            ("enable_seqscan", "off"),
+        ],
+    )
+    .await
+    .unwrap();
     let vector_plan = explain(
-        &pool,
+        &planner,
         "SELECT id FROM evimora_memories WHERE stale = FALSE \
          AND current_for_retrieval = TRUE \
          ORDER BY embedding::vector(3) <=> '[1,0,0]'::vector(3) LIMIT 5",
@@ -427,19 +445,20 @@ async fn current_retrieval_specialized_indexes_are_plannable() {
     .await;
     assert!(vector_plan.contains("evimora_memories_current_embedding_idx"));
     let text_plan = explain(
-        &pool,
+        &planner,
         "SELECT id FROM evimora_memories WHERE stale = FALSE \
          AND current_for_retrieval = TRUE \
          AND search_vector @@ plainto_tsquery('simple', 'tea')",
     )
     .await;
     assert!(text_plan.contains("evimora_memories_current_text_idx"));
+    drop(planner);
     drop(manager);
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
 }
 
 /// Creates an isolated migrated schema within the configured live test database.
-async fn test_database() -> (sqlx::PgPool, String) {
+async fn test_database() -> (db::DbPool, String) {
     test_database_with_profile(MemoryProfile::new(
         "live-embedding",
         "v1",
@@ -452,25 +471,20 @@ async fn test_database() -> (sqlx::PgPool, String) {
 }
 
 /// Creates a fresh isolated schema with the selected Rust content compatibility profile.
-async fn test_database_with_profile(profile: MemoryProfile) -> (sqlx::PgPool, String) {
+async fn test_database_with_profile(profile: MemoryProfile) -> (db::DbPool, String) {
     let database_url = std::env::var("MEMORY_POSTGRES_DATABASE_URL")
         .expect("MEMORY_POSTGRES_DATABASE_URL must select an isolated test database");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
+    let admin = postgres::connect(&database_url, 1, &[]).await.unwrap();
     let schema = format!("evimora_test_{}", uuid::Uuid::now_v7().simple());
     execute_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
     drop(admin);
-    let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
-        .unwrap()
-        .options([("search_path", format!("{schema},public"))]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = postgres::connect(
+        &database_url,
+        8,
+        &[("search_path", &format!("{schema},public"))],
+    )
+    .await
+    .unwrap();
     for statement in migration_sql(profile) {
         execute_sql(&pool, &statement).await;
     }
@@ -478,14 +492,14 @@ async fn test_database_with_profile(profile: MemoryProfile) -> (sqlx::PgPool, St
 }
 
 /// Seeds a canonical two-edge chain and forces archive-index relation fallback.
-async fn seed_corroboration_chain(pool: &sqlx::PgPool) {
-    let rows = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
+async fn seed_corroboration_chain(pool: &db::DbPool) {
+    let rows = db::query(
         "SELECT memory.id, memory.evidence_id FROM evimora_memories memory \
          JOIN evimora_evidence evidence ON evidence.id = memory.evidence_id \
          WHERE memory.user_key = 'user-chain' AND memory.agent_key = 'agent' \
          ORDER BY evidence.evidence_key",
     )
-    .fetch_all(pool)
+    .all::<(uuid::Uuid, uuid::Uuid)>(&mut pool.clone())
     .await
     .unwrap();
     assert_eq!(rows.len(), 3);
@@ -501,7 +515,7 @@ async fn seed_corroboration_chain(pool: &sqlx::PgPool) {
 
 /// Inserts one symmetric relation using canonical UUID ordering.
 async fn insert_corroboration(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
     left: (uuid::Uuid, uuid::Uuid),
     right: (uuid::Uuid, uuid::Uuid),
 ) {
@@ -510,22 +524,22 @@ async fn insert_corroboration(
     } else {
         (right.0, left.0)
     };
-    sqlx::query(
+    db::query(
         "INSERT INTO evimora_relations \
          (from_memory_id, to_memory_id, user_key, agent_key, origin_evidence_id, \
           kind, effective_at, reconciler_revision, created_at) \
-         VALUES ($1, $2, 'user-chain', 'agent', $3, 'corroborates', NULL, 'fixture', now())",
+         VALUES (:from, :to, 'user-chain', 'agent', :evidence, 'corroborates', NULL, 'fixture', now())",
     )
-    .bind(from)
-    .bind(to)
-    .bind(right.1)
-    .execute(pool)
+    .bind("from", from)
+    .bind("to", to)
+    .bind("evidence", right.1)
+    .execute(&mut pool.clone())
     .await
     .unwrap();
 }
 
 /// Builds deterministic temporal providers for relation-time acceptance tests.
-async fn temporal_manager(pool: &sqlx::PgPool) -> MemoryManager<PostgresStore> {
+async fn temporal_manager(pool: &db::DbPool) -> MemoryManager<PostgresStore> {
     MemoryManager::builder(store(pool))
         .memory_extractor(TemporalExtractor)
         .embedding_provider(Embedder)
@@ -536,7 +550,7 @@ async fn temporal_manager(pool: &sqlx::PgPool) -> MemoryManager<PostgresStore> {
 }
 
 /// Builds deterministic providers with caller-selected operational limits.
-async fn static_manager(pool: &sqlx::PgPool, limits: MemoryLimits) -> MemoryManager<PostgresStore> {
+async fn static_manager(pool: &db::DbPool, limits: MemoryLimits) -> MemoryManager<PostgresStore> {
     MemoryManager::builder(store(pool))
         .memory_extractor(StaticExtractor)
         .embedding_provider(Embedder)
@@ -554,24 +568,19 @@ fn timestamp(value: &str) -> chrono::DateTime<chrono::Utc> {
 }
 
 /// Returns a deterministic PostgreSQL plan with sequential scans disabled for index assertions.
-async fn explain(pool: &sqlx::PgPool, sql: &str) -> String {
-    let mut connection = pool.acquire().await.unwrap();
-    sqlx::query("SET enable_seqscan = off")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    sqlx::query_scalar::<_, String>(&format!("EXPLAIN (COSTS OFF) {sql}"))
-        .fetch_all(&mut *connection)
+async fn explain(pool: &db::DbPool, sql: &str) -> String {
+    db::query(&format!("EXPLAIN (COSTS OFF) {sql}"))
+        .all::<(String,)>(&mut pool.clone())
         .await
         .unwrap()
+        .into_iter()
+        .map(|(line,)| line)
+        .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// Builds deterministic providers against the migrated live schema.
-async fn test_manager(
-    pool: &sqlx::PgPool,
-    calls: &Arc<AtomicUsize>,
-) -> MemoryManager<PostgresStore> {
+async fn test_manager(pool: &db::DbPool, calls: &Arc<AtomicUsize>) -> MemoryManager<PostgresStore> {
     MemoryManager::builder(store(pool))
         .memory_extractor(FlakyExtractor {
             calls: Arc::clone(calls),
@@ -729,14 +738,14 @@ fn migration_sql(profile: MemoryProfile) -> Vec<String> {
     planner.sql_migrate(&[migration]).unwrap()
 }
 
-async fn execute_sql(pool: &sqlx::PgPool, sql: &str) {
-    sqlx::query(sql).execute(pool).await.unwrap();
+async fn execute_sql(pool: &db::DbPool, sql: &str) {
+    db::query(sql).execute(&mut pool.clone()).await.unwrap();
 }
 
 /// Configures the same profile used by the isolated test migration.
-fn store(pool: &sqlx::PgPool) -> PostgresStore {
+fn store(pool: &db::DbPool) -> PostgresStore {
     PostgresStore::new(
-        mool::DbPool::from_pool(pool.clone()),
+        pool.clone(),
         MemoryProfile::new(
             "live-embedding",
             "v1",

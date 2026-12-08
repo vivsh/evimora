@@ -2,9 +2,9 @@ use super::*;
 use evimora::postgres::{EvidenceSubmission, PostgresStore, PostgresStoreError};
 use evimora::{MemoryStore, ReconciliationStore};
 
-pub(super) fn store(pool: &sqlx::PgPool) -> PostgresStore {
+pub(super) fn store(pool: &db::DbPool) -> PostgresStore {
     PostgresStore::new(
-        mool::DbPool::from_pool(pool.clone()),
+        pool.clone(),
         MemoryProfile::new(
             "live-embedding",
             "v1",
@@ -148,8 +148,8 @@ async fn stale_source_cannot_publish() {
             PostgresStoreError::EvidenceStale
         ))
     ));
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM evimora_memories")
-        .fetch_one(&pool)
+    let count: (i64,) = db::query("SELECT count(*) FROM evimora_memories")
+        .one(&mut pool.clone())
         .await
         .unwrap();
     assert_eq!(count.0, 0);
@@ -178,8 +178,8 @@ async fn empty_publication_is_idempotent() {
         .await
         .unwrap();
     assert!(manager.ingest(&source).await.unwrap().memory_ids.is_empty());
-    let state: (bool,) = sqlx::query_as("SELECT processed_at IS NOT NULL FROM evimora_evidence")
-        .fetch_one(&pool)
+    let state: (bool,) = db::query("SELECT processed_at IS NOT NULL FROM evimora_evidence")
+        .one(&mut pool.clone())
         .await
         .unwrap();
     assert!(state.0);
@@ -201,8 +201,8 @@ async fn concurrent_publication_is_idempotent() {
     let source = accept(manager.store(), &scope, "one", "Tea is hot.").await;
     let (left, right) = tokio::join!(manager.ingest(&source), manager.ingest(&source));
     assert_eq!(left.unwrap(), right.unwrap());
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM evimora_memories")
-        .fetch_one(&pool)
+    let count: (i64,) = db::query("SELECT count(*) FROM evimora_memories")
+        .one(&mut pool.clone())
         .await
         .unwrap();
     assert_eq!(count.0, 1);

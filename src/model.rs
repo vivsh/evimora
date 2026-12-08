@@ -430,6 +430,9 @@ impl Default for MemoryLimits {
 /// Errors raised by memory value validation.
 #[derive(Debug, Error)]
 pub enum MemoryError {
+    /// An inventory page bound was outside the supported range.
+    #[error("memory page size must be between 1 and 1000")]
+    InvalidPageSize,
     /// A required textual field was empty.
     #[error("{0} must not be empty")]
     Empty(&'static str),

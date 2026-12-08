@@ -34,7 +34,50 @@ impl<Id: Clone + Ord + Debug + Send + Sync, C: MemoryContent> MemoryStore for Ch
     type Scope = Id;
     type EvidenceId = Id;
     type MemoryId = Id;
+    type Cursor = Id;
     type Error = TestError;
+    async fn list(
+        &self,
+        scope: &Id,
+        request: &ListRequest<Id>,
+    ) -> Result<MemoryPage<Memory<Id, Id, C>, Id>, TestError> {
+        request.validate().map_err(|_| TestError)?;
+        if matches!(
+            request.sort,
+            MemorySort::CreatedAtAsc | MemorySort::CreatedAtDesc
+        ) {
+            return Err(TestError);
+        }
+        let rows = self.rows.lock().map_err(|_| TestError)?;
+        let items = rows
+            .get(scope)
+            .into_iter()
+            .flatten()
+            .filter(|_| {
+                request
+                    .after
+                    .as_ref()
+                    .is_none_or(|cursor| match request.sort {
+                        MemorySort::IdDesc => scope < cursor,
+                        _ => scope > cursor,
+                    })
+            })
+            .map(|m| Memory {
+                id: scope.clone(),
+                evidence_id: scope.clone(),
+                position: 0,
+                content: m.claim.content.clone(),
+                kind: m.claim.kind,
+                temporal: m.claim.temporal.clone(),
+                metadata: m.claim.metadata.clone(),
+                stale: false,
+            })
+            .collect();
+        Ok(MemoryPage {
+            items,
+            next_cursor: None,
+        })
+    }
     async fn validate(
         &self,
         _: &EmbeddingProfile,

@@ -1,5 +1,17 @@
 use super::*;
+use crate::postgres::vector::db_vector;
 use crate::postgres::{EvidenceId, MemoryId};
+
+/// Enforces immutable key/content identity for both acceptance and read-only source resolution.
+pub(super) fn validate_content_hash(
+    stored: &[u8],
+    submitted: &[u8],
+) -> Result<(), PostgresStoreError> {
+    if stored != submitted {
+        return Err(PostgresStoreError::EvidenceKeyConflict);
+    }
+    Ok(())
+}
 
 /// Persists claims, canonical entities, and links through one caller-owned transaction.
 pub(super) async fn insert_prepared(
@@ -35,7 +47,7 @@ fn memory_row(
     memory: &PreparedMemory,
     now: DateTime<Utc>,
 ) -> Result<MemoryRow, PostgresStoreError> {
-    let embedding = PgVector::from_embedding(&memory.embedding);
+    let embedding = db_vector(&memory.embedding)?;
     Ok(MemoryRow {
         id: memory.id.as_uuid(),
         user_key: evidence.user_key.clone(),

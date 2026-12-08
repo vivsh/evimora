@@ -37,6 +37,7 @@ pub type Rows<C = String> = BTreeMap<i64, (Message, Option<Vec<PreparedMemory<C>
 pub struct Store<C = String> {
     pub rows: Arc<Mutex<Rows<C>>>,
     pub writes: Arc<AtomicUsize>,
+    pub reads: Arc<AtomicUsize>,
 }
 impl<C> Store<C> {
     /// Seeds immutable source snapshots without creating completions.
@@ -46,6 +47,7 @@ impl<C> Store<C> {
                 messages.iter().map(|m| (m.id, (m.clone(), None))).collect(),
             )),
             writes: Arc::default(),
+            reads: Arc::default(),
         }
     }
 }
@@ -81,7 +83,42 @@ impl<C: MemoryContent> MemoryStore for Store<C> {
     type Scope = u32;
     type EvidenceId = i64;
     type MemoryId = String;
+    type Cursor = (i64, usize);
     type Error = StoreError;
+    async fn list(
+        &self,
+        scope: &u32,
+        request: &ListRequest<Self::Cursor>,
+    ) -> Result<MemoryPage<Memory<String, i64, C>, Self::Cursor>, StoreError> {
+        request.validate().map_err(|_| StoreError)?;
+        if matches!(
+            request.sort,
+            MemorySort::CreatedAtAsc | MemorySort::CreatedAtDesc
+        ) {
+            return Err(StoreError);
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let rows = self.rows.lock().map_err(|_| StoreError)?;
+        let mut matches = inventory_matches(&rows, *scope, request).into_iter();
+        let items = matches
+            .by_ref()
+            .take(request.limit)
+            .map(|(source, position, m)| Memory {
+                id: format!("{}:{position}", source.id),
+                evidence_id: source.id,
+                position: position as u32,
+                content: m.claim.content.clone(),
+                kind: m.claim.kind,
+                temporal: m.claim.temporal.clone(),
+                metadata: m.claim.metadata.clone(),
+                stale: false,
+            })
+            .collect::<Vec<_>>();
+        let next_cursor = matches
+            .next()
+            .and_then(|_| items.last().map(|m| (m.evidence_id, m.position as usize)));
+        Ok(MemoryPage { items, next_cursor })
+    }
     async fn validate(&self, _: &EmbeddingProfile, _: &ContentProfile) -> Result<(), StoreError> {
         Ok(())
     }
@@ -89,6 +126,7 @@ impl<C: MemoryContent> MemoryStore for Store<C> {
         &self,
         sources: &[Message],
     ) -> Result<Vec<Option<Vec<String>>>, StoreError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let rows = self.rows.lock().map_err(|_| StoreError)?;
         validate(&rows, sources)?;
         Ok(sources
@@ -134,6 +172,7 @@ impl<C: MemoryContent> MemoryStore for Store<C> {
         scope: &u32,
         _: &PreparedSearch,
     ) -> Result<Vec<SearchResult<String, i64, C>>, StoreError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let rows = self.rows.lock().map_err(|_| StoreError)?;
         Ok(rows
             .values()
@@ -161,6 +200,77 @@ impl<C: MemoryContent> MemoryStore for Store<C> {
                     })
             })
             .collect())
+    }
+}
+
+/// Selects scoped borrowed claims in the requested native composite-ID order.
+fn inventory_matches<'a, C>(
+    rows: &'a Rows<C>,
+    scope: u32,
+    request: &ListRequest<(i64, usize)>,
+) -> Vec<(&'a Message, usize, &'a PreparedMemory<C>)> {
+    let mut matches = rows
+        .values()
+        .filter(|(source, _)| source.scope == scope)
+        .flat_map(|(source, claims)| {
+            claims
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(move |(position, m)| (source, position, m))
+        })
+        .filter(|(source, position, _)| {
+            request.after.is_none_or(|cursor| match request.sort {
+                MemorySort::IdDesc => (source.id, *position) < cursor,
+                _ => (source.id, *position) > cursor,
+            })
+        })
+        .collect::<Vec<_>>();
+    if request.sort == MemorySort::IdDesc {
+        matches.reverse();
+    }
+    matches
+}
+
+impl<C: MemoryContent> PreviewStore for Store<C> {
+    type Submission = Message;
+    async fn validate_preview(&self, content: &ContentProfile) -> Result<(), StoreError> {
+        if *content != ContentProfile::of::<C>().map_err(|_| StoreError)? {
+            return Err(StoreError);
+        }
+        Ok(())
+    }
+    async fn resolve_preview<'a>(
+        &self,
+        scope: &u32,
+        sources: &'a [Message],
+    ) -> Result<Vec<ResolvedEvidence<'a>>, StoreError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let rows = self.rows.lock().map_err(|_| StoreError)?;
+        let mut seen = BTreeSet::new();
+        sources
+            .iter()
+            .map(|source| {
+                if source.scope != *scope || !seen.insert(source.id) {
+                    return Err(StoreError);
+                }
+                let completed = if let Some((stored, claims)) = rows.get(&source.id) {
+                    if stored != source {
+                        return Err(StoreError);
+                    }
+                    claims.is_some()
+                } else {
+                    false
+                };
+                Ok(ResolvedEvidence {
+                    evidence: ExtractionEvidence {
+                        content: &source.text,
+                        observed_at: source.at,
+                    },
+                    completed,
+                })
+            })
+            .collect()
     }
 }
 

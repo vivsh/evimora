@@ -10,7 +10,7 @@ use crate::{
 pub struct MemoryManager<S: MemoryStore> {
     pub(super) store: S,
     pub(super) extractor: Arc<dyn MemoryExtractor<S::Content>>,
-    pub(super) embedder: Arc<dyn EmbeddingProvider>,
+    pub(super) embedder: Option<Arc<dyn EmbeddingProvider>>,
     pub(super) entity_extractor: Option<Arc<dyn EntityExtractor>>,
     pub(super) reconciler: Option<Arc<dyn MemoryReconciler<S::MemoryId, S::Content>>>,
     pub(super) reranker: Option<Arc<dyn MemoryReranker<S::MemoryId, S::Content>>>,
@@ -19,6 +19,16 @@ pub struct MemoryManager<S: MemoryStore> {
 }
 
 impl<S: MemoryStore> MemoryManager<S> {
+    /// Rejects full-manager operations before any store or quota-consuming provider work.
+    pub(super) fn require_embedder(
+        &self,
+    ) -> Result<&dyn EmbeddingProvider, MemoryManagerError<S::Error>> {
+        self.embedder.as_deref().ok_or_else(|| {
+            MemoryManagerError::InvalidConfiguration(vec![
+                "operation requires a full manager built with an embedding provider".into(),
+            ])
+        })
+    }
     /// Borrows the configured store for application-owned source and maintenance operations.
     pub fn store(&self) -> &S {
         &self.store
@@ -60,7 +70,7 @@ impl<S: MemoryStore> MemoryManagerBuilder<S> {
         self.extractor = Some(Arc::new(provider));
         self
     }
-    /// Sets the required batch embedding provider.
+    /// Sets the batch embedding provider required by `build`; omit it for `build_preview`.
     pub fn embedding_provider(mut self, provider: impl EmbeddingProvider + 'static) -> Self {
         self.embedder = Some(Arc::new(provider));
         self
@@ -94,26 +104,45 @@ impl<S: MemoryStore> MemoryManagerBuilder<S> {
     }
     /// Validates configuration and embedding compatibility without owning source lifecycle.
     pub async fn build(mut self) -> Result<MemoryManager<S>, MemoryManagerError<S::Error>> {
-        self.validate_configuration();
-        if !self.errors.is_empty() {
-            return Err(MemoryManagerError::InvalidConfiguration(self.errors));
-        }
-        let extractor = self.extractor.ok_or_else(|| {
-            MemoryManagerError::InvalidConfiguration(vec!["missing extractor".into()])
-        })?;
-        let embedder = self.embedder.ok_or_else(|| {
+        let contract = self.prepare(true)?;
+        let embedder = self.embedder.as_ref().ok_or_else(|| {
             MemoryManagerError::InvalidConfiguration(vec!["missing embedder".into()])
         })?;
-        let contract = crate::ExtractionContract::new::<S::Content>(&self.limits)?;
         self.store
             .validate(&embedder.profile(), contract.profile())
             .await
             .map_err(MemoryManagerError::Store)?;
+        self.finish(contract)
+    }
+
+    /// Builds extraction-preview and inventory capability without an embedding runtime.
+    /// Rejects supplied embedding providers; validates the store's extraction compatibility.
+    /// Ingestion, search and reconciliation fail before I/O on the returned manager.
+    pub async fn build_preview(mut self) -> Result<MemoryManager<S>, MemoryManagerError<S::Error>>
+    where
+        S: crate::PreviewStore,
+    {
+        let contract = self.prepare(false)?;
+        self.store
+            .validate_preview(contract.profile())
+            .await
+            .map_err(MemoryManagerError::Store)?;
+        self.finish(contract)
+    }
+
+    /// Moves already validated components into their single authoritative manager owner.
+    fn finish(
+        self,
+        contract: crate::ExtractionContract,
+    ) -> Result<MemoryManager<S>, MemoryManagerError<S::Error>> {
+        let extractor = self.extractor.ok_or_else(|| {
+            MemoryManagerError::InvalidConfiguration(vec!["missing extractor".into()])
+        })?;
         Ok(MemoryManager {
             store: self.store,
             contract,
             extractor,
-            embedder,
+            embedder: self.embedder,
             entity_extractor: self.entity_extractor,
             reconciler: self.reconciler,
             reranker: self.reranker,
@@ -121,13 +150,31 @@ impl<S: MemoryStore> MemoryManagerBuilder<S> {
         })
     }
 
+    /// Validates immutable configuration before storage access or schema compilation.
+    fn prepare(
+        &mut self,
+        full: bool,
+    ) -> Result<crate::ExtractionContract, MemoryManagerError<S::Error>> {
+        self.validate_configuration(full);
+        if !self.errors.is_empty() {
+            return Err(MemoryManagerError::InvalidConfiguration(std::mem::take(
+                &mut self.errors,
+            )));
+        }
+        Ok(crate::ExtractionContract::new::<S::Content>(&self.limits)?)
+    }
+
     /// Collects provider and identity errors without allocating placeholder runtime providers.
-    fn validate_configuration(&mut self) {
+    fn validate_configuration(&mut self, full: bool) {
         if self.extractor.is_none() {
             self.errors.push("memory extractor is required".into());
         }
-        if self.embedder.is_none() {
+        if full && self.embedder.is_none() {
             self.errors.push("embedding provider is required".into());
+        }
+        if !full && self.embedder.is_some() {
+            self.errors
+                .push("build_preview does not accept an embedding provider".into());
         }
         if let Some(provider) = &self.extractor
             && provider.revision().trim().is_empty()
@@ -141,7 +188,7 @@ impl<S: MemoryStore> MemoryManagerBuilder<S> {
             self.errors
                 .push("reconciler revision must not be empty".into());
         }
-        if let Some(provider) = &self.embedder {
+        if full && let Some(provider) = &self.embedder {
             validation::profile(&provider.profile(), &mut self.errors);
         }
     }

@@ -40,6 +40,9 @@ pub struct ExtractionRequest<'a> {
     pub extract_indices: &'a [usize],
     /// Optional hard UTF-8 byte limit for a required, caller-owned batch summary.
     pub summary_max_bytes: Option<usize>,
+    /// Borrowed prior continuity for updating the summary, never evidence or support for new claims.
+    /// Providers must keep this outside the indexed evidence array; Evimora never persists it.
+    pub previous_summary: Option<&'a str>,
     /// Maximum claims accepted by Evimora.
     pub max_memories: usize,
     /// Target size of one concise claim.

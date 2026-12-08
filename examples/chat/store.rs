@@ -61,7 +61,7 @@ impl ChatStore {
 pub(super) enum StoreError {
     #[error("source no longer matches the application record")]
     ObsoleteSource,
-    #[error("this fixture supports only unversioned lexical search and plain claims")]
+    #[error("unsupported search, inventory or claim options for this fixture")]
     Unsupported,
     #[error("fixture embedding profile mismatch")]
     Profile,
@@ -73,7 +73,35 @@ impl MemoryStore for ChatStore {
     type Scope = Uuid;
     type EvidenceId = i64;
     type MemoryId = String;
+    type Cursor = (i64, usize);
     type Error = StoreError;
+
+    /// Lists by native composite identity (message ID, position), not the rendered string key.
+    /// Creation-time sorts are unsupported because this example retains no claim creation time.
+    async fn list(
+        &self,
+        scope: &Uuid,
+        request: &ListRequest<Self::Cursor>,
+    ) -> Result<MemoryPage<Memory<String, i64>, Self::Cursor>, StoreError> {
+        request.validate().map_err(|_| StoreError::Unsupported)?;
+        if matches!(
+            request.sort,
+            MemorySort::CreatedAtAsc | MemorySort::CreatedAtDesc
+        ) {
+            return Err(StoreError::Unsupported);
+        }
+        let sources = self.messages.lock().await;
+        let mut matches = inventory_matches(&sources, *scope, request).into_iter();
+        let items = matches
+            .by_ref()
+            .take(request.limit)
+            .map(|(source, position, m)| result(source, m, position, 0.0).memory)
+            .collect::<Vec<_>>();
+        let next_cursor = matches
+            .next()
+            .and_then(|_| items.last().map(|m| (m.evidence_id, m.position as usize)));
+        Ok(MemoryPage { items, next_cursor })
+    }
 
     async fn validate(
         &self,
@@ -183,6 +211,36 @@ impl MemoryStore for ChatStore {
         found.truncate(query.request.limit as usize);
         Ok(found)
     }
+}
+
+/// Selects and orders borrowed claims by the fixture's composite native identity.
+fn inventory_matches<'a>(
+    sources: &'a BTreeMap<i64, Message>,
+    scope: Uuid,
+    request: &ListRequest<(i64, usize)>,
+) -> Vec<(&'a Message, usize, &'a PreparedMemory)> {
+    let mut matches = sources
+        .values()
+        .filter(|source| source.conversation_id == scope)
+        .flat_map(|source| {
+            source
+                .memories
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(move |(position, m)| (source, position, m))
+        })
+        .filter(|(source, position, _)| {
+            request.after.is_none_or(|cursor| match request.sort {
+                MemorySort::IdDesc => (source.id, *position) < cursor,
+                _ => (source.id, *position) > cursor,
+            })
+        })
+        .collect::<Vec<_>>();
+    if request.sort == MemorySort::IdDesc {
+        matches.reverse();
+    }
+    matches
 }
 
 /// Validates all source snapshots and the conversation partition before any batch mutation.

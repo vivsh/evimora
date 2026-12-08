@@ -108,8 +108,8 @@ async fn deleted_context_aborts_batch() {
         ))
     ));
     assert_eq!(store.load_ingestions(&sources[1..]).await.unwrap(), [None]);
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM evimora_memories")
-        .fetch_one(&pool)
+    let count: (i64,) = db::query("SELECT count(*) FROM evimora_memories")
+        .one(&mut pool.clone())
         .await
         .unwrap();
     assert_eq!(count.0, 0);
@@ -151,7 +151,7 @@ async fn overlapping_batches_first_commit_wins() {
         &retry.memory_ids[1..],
         &[committed.memory_ids[1], committed.memory_ids[0]]
     );
-    let rows: Vec<(String, String, i32)> = sqlx::query_as("SELECT e.evidence_key,m.text,m.position FROM evimora_memories m JOIN evimora_evidence e ON e.id=m.evidence_id ORDER BY e.evidence_key").fetch_all(&pool).await.unwrap();
+    let rows: Vec<(String, String, i32)> = db::query("SELECT e.evidence_key,m.text,m.position FROM evimora_memories m JOIN evimora_evidence e ON e.id=m.evidence_id ORDER BY e.evidence_key").all(&mut pool.clone()).await.unwrap();
     assert_eq!(
         rows,
         [
@@ -192,8 +192,8 @@ async fn second_owner_failure_rolls_back_batch() {
     ] {
         assert!(store.publish(&sources, &claims).await.is_err());
         assert_eq!(store.load_ingestions(&sources).await.unwrap(), [None, None]);
-        let count: (i64,) = sqlx::query_as("SELECT count(*) FROM evimora_memories")
-            .fetch_one(&pool)
+        let count: (i64,) = db::query("SELECT count(*) FROM evimora_memories")
+            .one(&mut pool.clone())
             .await
             .unwrap();
         assert_eq!(count.0, 0);

@@ -28,6 +28,7 @@ impl<S: MemoryStore> MemoryManager<S> {
         Vec<SearchResult<S::MemoryId, S::EvidenceId, S::Content>>,
         MemoryManagerError<S::Error>,
     > {
+        let embedder = self.require_embedder()?;
         validation::search(&request).map_err(MemoryManagerError::InvalidInput)?;
         if request.rerank_candidate_limit.is_some() && self.reranker.is_none() {
             return Err(MemoryManagerError::RerankerDisabled);
@@ -35,11 +36,10 @@ impl<S: MemoryStore> MemoryManager<S> {
         super::temporal::analyze_temporal_query(&mut request, Utc::now());
         self.query_entities(&mut request).await?;
         let embedding = if request.weights.vector > 0.0 {
-            let mut batch = self
-                .embedder
+            let mut batch = embedder
                 .embed_queries(std::slice::from_ref(&request.text))
                 .await?;
-            validation::embeddings(&batch, 1, self.embedder.profile().dimensions)
+            validation::embeddings(&batch, 1, embedder.profile().dimensions)
                 .map_err(MemoryManagerError::InvalidInput)?;
             batch.pop()
         } else {

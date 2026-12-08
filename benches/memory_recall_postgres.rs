@@ -1,4 +1,7 @@
-use std::{env, str::FromStr, time::Instant};
+use std::{env, time::Instant};
+
+#[path = "../tests/support/postgres.rs"]
+mod postgres;
 
 use chrono::Utc;
 use evimora::postgres::{EvidenceId, MemoryId};
@@ -7,7 +10,7 @@ use evimora::postgres::{
     memory_schema,
 };
 use evimora::{RecallBatch, RecallCandidate, RecallError, RecallReceipt};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use mool as db;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -60,10 +63,10 @@ async fn run(database_url: &str) -> Result<(), BenchmarkError> {
 }
 
 /// Runs recording, storage, and aggregation measurements inside one isolated schema.
-async fn run_in_schema(pool: &sqlx::PgPool) -> Result<(), BenchmarkError> {
+async fn run_in_schema(pool: &db::DbPool) -> Result<(), BenchmarkError> {
     apply_memory_schema(pool).await?;
     let memory_id = seed_memory(pool).await?;
-    let store = RecallStore::builder(mool::DbPool::from_pool(pool.clone()))
+    let store = RecallStore::builder(pool.clone())
         .retrieved_sampling(0.0)
         .max_record_batch(1_024)
         .build()
@@ -117,7 +120,7 @@ async fn record_samples(
 
 /// Measures one exact 5,000-event aggregation against a clean table per sample.
 async fn benchmark_aggregation(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
     store: &RecallStore,
     recorder: &RecallRecorder,
     memory_id: MemoryId,
@@ -168,9 +171,9 @@ fn recall_batches(
         .collect()
 }
 
-async fn reset_recall_tables(pool: &sqlx::PgPool) -> Result<(), BenchmarkError> {
-    sqlx::query("TRUNCATE TABLE evimora_recall_events, evimora_recall_stats")
-        .execute(pool)
+async fn reset_recall_tables(pool: &db::DbPool) -> Result<(), BenchmarkError> {
+    db::query("TRUNCATE TABLE evimora_recall_events, evimora_recall_stats")
+        .execute(&mut pool.clone())
         .await?;
     Ok(())
 }
@@ -234,7 +237,7 @@ fn percentile(samples: &[f64], percentile: usize) -> f64 {
     samples[rank.min(samples.len().saturating_sub(1))]
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, db::Record)]
 struct EventStorage {
     event_count: i64,
     table_bytes: i64,
@@ -259,38 +262,35 @@ impl EventStorage {
 }
 
 /// Vacuums the retained fixture before reading PostgreSQL relation sizes.
-async fn measure_event_storage(pool: &sqlx::PgPool) -> Result<EventStorage, BenchmarkError> {
-    sqlx::query("VACUUM (ANALYZE) evimora_recall_events")
-        .execute(pool)
+async fn measure_event_storage(pool: &db::DbPool) -> Result<EventStorage, BenchmarkError> {
+    db::query("VACUUM (ANALYZE) evimora_recall_events")
+        .execute(&mut pool.clone())
         .await?;
-    let storage = sqlx::query_as::<_, EventStorage>(
+    let storage = db::query(
         "SELECT COUNT(*)::bigint AS event_count, \
          pg_table_size('evimora_recall_events'::regclass)::bigint AS table_bytes, \
          pg_indexes_size('evimora_recall_events'::regclass)::bigint AS index_bytes, \
          pg_total_relation_size('evimora_recall_events'::regclass)::bigint AS total_bytes \
          FROM evimora_recall_events",
     )
-    .fetch_one(pool)
+    .one::<EventStorage>(&mut pool.clone())
     .await?;
     Ok(storage)
 }
 
 struct BenchmarkDatabase {
-    admin: sqlx::PgPool,
-    pool: sqlx::PgPool,
+    admin: db::DbPool,
+    pool: db::DbPool,
     schema: String,
 }
 
 impl BenchmarkDatabase {
     /// Creates an isolated schema and a UTC pool whose search path selects it.
     async fn create(database_url: &str) -> Result<Self, BenchmarkError> {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(database_url)
-            .await?;
+        let mut admin = postgres::connect(database_url, 1, &[]).await?;
         let schema = format!("evimora_recall_bench_{}", Uuid::now_v7().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
+        db::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&mut admin)
             .await?;
         match benchmark_pool(database_url, &schema).await {
             Ok(pool) => Ok(Self {
@@ -299,50 +299,38 @@ impl BenchmarkDatabase {
                 schema,
             }),
             Err(error) => {
-                let _ = sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-                    .execute(&admin)
+                let _ = db::query(&format!("DROP SCHEMA {schema} CASCADE"))
+                    .execute(&mut admin)
                     .await;
-                admin.close().await;
                 Err(error)
             }
         }
     }
 
-    /// Closes benchmark connections before dropping only the generated schema.
-    async fn cleanup(self) -> Result<(), BenchmarkError> {
-        self.pool.close().await;
-        let result = sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
+    /// Releases the benchmark pool and drops the generated schema.
+    async fn cleanup(mut self) -> Result<(), BenchmarkError> {
+        drop(self.pool);
+        let result = db::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(&mut self.admin)
             .await;
-        self.admin.close().await;
         result?;
         Ok(())
     }
 }
 
 /// Builds the scoped benchmark pool with Mool's required UTC session contract.
-async fn benchmark_pool(database_url: &str, schema: &str) -> Result<sqlx::PgPool, BenchmarkError> {
-    let options = PgConnectOptions::from_str(database_url)?
-        .options([("search_path", format!("{schema},public"))]);
-    let pool = PgPoolOptions::new()
-        .min_connections(1)
-        .max_connections(8)
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::query("SET TIME ZONE 'UTC'")
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect_with(options)
-        .await?;
-    Ok(pool)
+async fn benchmark_pool(database_url: &str, schema: &str) -> Result<db::DbPool, BenchmarkError> {
+    Ok(postgres::connect(
+        database_url,
+        8,
+        &[("search_path", &format!("{schema},public"))],
+    )
+    .await?)
 }
 
-async fn apply_memory_schema(pool: &sqlx::PgPool) -> Result<(), BenchmarkError> {
+async fn apply_memory_schema(pool: &db::DbPool) -> Result<(), BenchmarkError> {
     for statement in migration_sql()? {
-        sqlx::query(&statement).execute(pool).await?;
+        db::query(&statement).execute(&mut pool.clone()).await?;
     }
     Ok(())
 }
@@ -400,53 +388,53 @@ fn memory_profile() -> MemoryProfile {
 }
 
 /// Inserts one valid evidence-backed memory directly, avoiding provider latency.
-async fn seed_memory(pool: &sqlx::PgPool) -> Result<MemoryId, BenchmarkError> {
+async fn seed_memory(pool: &db::DbPool) -> Result<MemoryId, BenchmarkError> {
     let evidence_id = Uuid::now_v7();
     let memory_id = Uuid::now_v7();
     let now = Utc::now();
     seed_evidence(pool, evidence_id, now).await?;
-    sqlx::query(
+    db::query(
         "INSERT INTO evimora_memories (id, user_key, agent_key, evidence_id, position, content, text, \
          content_hash, kind, valid_from, valid_until, event_at, temporal_precision, \
          temporal_state, embedding, metadata, created_at, stale, current_for_retrieval) \
-         VALUES ($1, $2, $3, $4, 0, to_jsonb(CAST($5 AS text)), $5, $6, 'fact', NULL, NULL, NULL, 'unknown', \
-         'unspecified', CAST($7 AS vector(3)), $8, $9, FALSE, TRUE)",
+         VALUES (:id, :user_key, :agent_key, :evidence_id, 0, to_jsonb(CAST(:text AS text)), :text, :hash, 'fact', NULL, NULL, NULL, 'unknown', \
+         'unspecified', CAST(:vector AS vector(3)), :metadata, :now, FALSE, TRUE)",
     )
-    .bind(memory_id)
-    .bind(USER_KEY)
-    .bind(AGENT_KEY)
-    .bind(evidence_id)
-    .bind("The benchmark user prefers deterministic memory telemetry.")
-    .bind(vec![2_u8; 32])
-    .bind("[1,0,0]")
-    .bind(serde_json::json!({}))
-    .bind(now)
-    .execute(pool)
+    .bind("id", memory_id)
+    .bind("user_key", USER_KEY)
+    .bind("agent_key", AGENT_KEY)
+    .bind("evidence_id", evidence_id)
+    .bind("text", "The benchmark user prefers deterministic memory telemetry.")
+    .bind("hash", vec![2_u8; 32])
+    .bind("vector", "[1,0,0]")
+    .bind("metadata", serde_json::json!({}))
+    .bind("now", now)
+    .execute(&mut pool.clone())
     .await?;
     Ok(MemoryId::from(memory_id))
 }
 
 /// Inserts the immutable evidence row required by the benchmark memory foreign key.
 async fn seed_evidence(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
     evidence_id: Uuid,
     now: chrono::DateTime<Utc>,
 ) -> Result<(), BenchmarkError> {
-    sqlx::query(
+    db::query(
         "INSERT INTO evimora_evidence (id, user_key, agent_key, evidence_key, content, \
          content_hash, metadata, observed_at, created_at, processed_at, \
          extractor_revision, reconciler_revision, stale) \
-         VALUES ($1, $2, $3, 'benchmark:evidence:v1', $4, $5, $6, $7, $7, $7, 'recall-benchmark-extractor-v1', \
+         VALUES (:id, :user_key, :agent_key, 'benchmark:evidence:v1', :content, :hash, :metadata, :now, :now, :now, 'recall-benchmark-extractor-v1', \
          'recall-benchmark-reconciler-v1', FALSE)",
     )
-    .bind(evidence_id)
-    .bind(USER_KEY)
-    .bind(AGENT_KEY)
-    .bind("The benchmark user prefers deterministic memory telemetry.")
-    .bind(vec![1_u8; 32])
-    .bind(serde_json::json!({}))
-    .bind(now)
-    .execute(pool)
+    .bind("id", evidence_id)
+    .bind("user_key", USER_KEY)
+    .bind("agent_key", AGENT_KEY)
+    .bind("content", "The benchmark user prefers deterministic memory telemetry.")
+    .bind("hash", vec![1_u8; 32])
+    .bind("metadata", serde_json::json!({}))
+    .bind("now", now)
+    .execute(&mut pool.clone())
     .await?;
     Ok(())
 }
@@ -454,7 +442,7 @@ async fn seed_evidence(
 #[derive(Debug, Error)]
 enum BenchmarkError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] db::DbError),
     #[error(transparent)]
     Recall(#[from] RecallError<MemoryId>),
     #[error(transparent)]

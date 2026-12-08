@@ -3,6 +3,7 @@
 mod entity;
 mod evidence;
 mod ids;
+mod listing;
 pub(crate) mod models;
 mod projection;
 pub(crate) mod repository;
@@ -15,6 +16,7 @@ mod vector;
 pub use entity::Entity;
 pub use evidence::{EvidenceSubmission, StoredEvidence};
 pub use ids::{EntityId, EvidenceId, MemoryId};
+pub use listing::MemoryCursor;
 
 #[cfg(feature = "recall-postgres")]
 mod recall;

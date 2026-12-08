@@ -63,17 +63,14 @@ fn profile() -> MemoryProfile {
     .content::<Property>()
     .unwrap()
 }
-async fn manager(pool: &sqlx::PgPool) -> MemoryManager<PostgresStore<Property>> {
-    MemoryManager::builder(PostgresStore::new(
-        mool::DbPool::from_pool(pool.clone()),
-        profile(),
-    ))
-    .memory_extractor(Extractor)
-    .embedding_provider(Embedder)
-    .reconciler(TypedReconciler)
-    .build()
-    .await
-    .unwrap()
+async fn manager(pool: &db::DbPool) -> MemoryManager<PostgresStore<Property>> {
+    MemoryManager::builder(PostgresStore::new(pool.clone(), profile()))
+        .memory_extractor(Extractor)
+        .embedding_provider(Embedder)
+        .reconciler(TypedReconciler)
+        .build()
+        .await
+        .unwrap()
 }
 async fn source(
     manager: &MemoryManager<PostgresStore<Property>>,
@@ -106,6 +103,24 @@ async fn typed_jsonb_reconciliation_and_deletion() {
     let mut request = SearchRequest::new("water").unwrap();
     request.limit = 1;
     let results = manager.search_with(&scope, request).await.unwrap();
+    let page = manager
+        .list(&scope, evimora::ListRequest::new().limit(1))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].content.value, 1);
+    assert_eq!(page.items[0].evidence_id, first.id);
+    let next = manager
+        .list(
+            &scope,
+            evimora::ListRequest::new()
+                .limit(1)
+                .after(page.next_cursor.unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.items[0].content.value, 2);
+    assert_eq!(next.next_cursor, None);
     assert_eq!(results.len(), 2);
     assert!(
         results
@@ -119,12 +134,10 @@ async fn typed_jsonb_reconciliation_and_deletion() {
             .collect::<std::collections::BTreeSet<_>>(),
         [1, 2].into_iter().collect()
     );
-    let rows = sqlx::query_as::<_, (serde_json::Value, String)>(
-        "SELECT content, text FROM evimora_memories",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let rows = db::query("SELECT content, text FROM evimora_memories")
+        .all::<(serde_json::Value, String)>(&mut pool.clone())
+        .await
+        .unwrap();
     assert!(
         rows.iter()
             .all(|(content, text)| content.is_object() && text == "water has a recorded property")
@@ -154,8 +167,8 @@ async fn typed_publication_rollback_and_retry() {
             .is_err()
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM evimora_memories")
-            .fetch_one(&pool)
+        db::query("SELECT count(*) FROM evimora_memories")
+            .scalar::<i64>(&mut pool.clone())
             .await
             .unwrap(),
         0
@@ -207,8 +220,7 @@ async fn typed_profile_and_corrupt_payload_rejection() {
             1 => incompatible.content.revision.push('x'),
             _ => incompatible.content.schema_hash[0] ^= 1,
         }
-        let store =
-            PostgresStore::<Property>::new(mool::DbPool::from_pool(pool.clone()), incompatible);
+        let store = PostgresStore::<Property>::new(pool.clone(), incompatible);
         assert!(matches!(
             store
                 .validate(&Embedder.profile(), &profile().content)
@@ -224,6 +236,17 @@ async fn typed_profile_and_corrupt_payload_rejection() {
         "UPDATE evimora_memories SET content = '\"invalid payload\"'::jsonb",
     )
     .await;
+    assert!(matches!(
+        manager
+            .list(
+                &("book".into(), "reader".into()),
+                evimora::ListRequest::new()
+            )
+            .await,
+        Err(evimora::MemoryManagerError::Store(
+            PostgresStoreError::Content(ContentError::InvalidJson)
+        ))
+    ));
     assert!(matches!(
         manager
             .search(&("book".into(), "reader".into()), "water")

@@ -82,6 +82,19 @@ where
         vec![id.clone()]
     );
     let results = manager.search(&id, "claim").await.unwrap();
+    let page = manager.list(&id, ListRequest::new()).await.unwrap();
+    assert_eq!(page.items[0].content, content);
+    assert_eq!(page.items[0].id, id);
+    assert_eq!(page.items[0].evidence_id, id);
+    let preview = manager
+        .ingest(&Message {
+            id: id.clone(),
+            content: "source".into(),
+        })
+        .preview()
+        .await
+        .unwrap();
+    assert_eq!(preview.memories[0].content, content);
     assert_eq!(results[0].memory.content, content);
     assert_eq!(results[0].memory.evidence_id, id);
     let context = ContextAssembler::default()

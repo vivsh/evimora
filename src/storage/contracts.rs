@@ -28,8 +28,36 @@ pub trait MemoryStore: Send + Sync {
     type EvidenceId: Clone + Debug + Send + Sync;
     /// Native durable claim identifier. Ordering is for deterministic sets, not chronology.
     type MemoryId: Clone + Debug + Ord + Send + Sync;
+    /// Native keyset continuation. It need not share the memory ID's type or ordering.
+    type Cursor: Send + Sync;
     /// Structured storage failure, including unsupported requests and revision conflicts.
     type Error: Error + Send + Sync + 'static;
+
+    /// Lists individual scoped claims, including corroborated/superseded claims, without
+    /// providers, relevance filtering, relation expansion, telemetry, or mutations.
+    /// Validate bounds, exclude stale sources/claims unless requested, and enforce scope
+    /// on every page. Honor the requested sort with an immutable total order; creation time
+    /// means claim creation, not source observation, and ties use native ID in the same direction.
+    /// Stores without creation timestamps must reject time sorts. Document native ID ordering
+    /// and require callers to keep scope, sort and stale policy unchanged across continuation.
+    /// Return an exclusive cursor
+    /// only when more matches exist; such pages must contain exactly the requested limit.
+    /// A deleted cursor row must not invalidate continuation.
+    /// No cross-page snapshot is promised. Unsupported requests must fail explicitly.
+    #[allow(clippy::type_complexity)]
+    fn list(
+        &self,
+        scope: &Self::Scope,
+        request: &crate::ListRequest<Self::Cursor>,
+    ) -> impl Future<
+        Output = Result<
+            crate::MemoryPage<
+                crate::Memory<Self::MemoryId, Self::EvidenceId, Self::Content>,
+                Self::Cursor,
+            >,
+            Self::Error,
+        >,
+    > + Send;
 
     /// Checks content and embedding compatibility; must not run migrations or rewrite profiles.
     fn validate(

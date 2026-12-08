@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::models::{MemoryRelationRow, MemoryRow};
 use super::repository::{MemoryRepository, PostgresStoreError, memory_from_row};
-use super::vector::PgVector;
+use super::vector::db_vector;
 use crate::{
     ClaimView, Embedding, SearchRequest, SearchResult, SearchTimeline, StalePolicy, ValidTime,
 };
@@ -163,7 +163,7 @@ impl CandidatePlan {
         if self.vector
             && let Some(embedding) = embedding
         {
-            let vector = PgVector::from_embedding(embedding);
+            let vector = db_vector(embedding)?;
             query = query.bind("embedding", vector);
         }
         if self.entity {

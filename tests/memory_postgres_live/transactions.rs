@@ -6,7 +6,7 @@ use super::*;
 async fn acceptance_obeys_caller_transaction() {
     let (pool, schema) = test_database().await;
     let store = store(&pool);
-    let db = mool::DbPool::from_pool(pool.clone());
+    let db = pool.clone();
     let scope = ("transaction-user".into(), "companion".into());
     let mut tx = db.begin().await.unwrap();
     store
@@ -49,7 +49,7 @@ async fn acceptance_obeys_caller_transaction() {
 async fn deletion_obeys_caller_transaction() {
     let (pool, schema) = test_database().await;
     let store = store(&pool);
-    let db = mool::DbPool::from_pool(pool.clone());
+    let db = pool.clone();
     let scope = ("transaction-user".into(), "companion".into());
     let manager = MemoryManager::builder(store.clone())
         .memory_extractor(StaticExtractor)
@@ -76,8 +76,8 @@ async fn deletion_obeys_caller_transaction() {
     store.delete_scope(&scope).await.unwrap();
     assert!(store.get(&scope, "one").await.unwrap().is_none());
     assert!(manager.search(&scope, "tea").await.unwrap().is_empty());
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM evimora_profile")
-        .fetch_one(&pool)
+    let count: i64 = db::query("SELECT count(*) FROM evimora_profile")
+        .scalar(&mut pool.clone())
         .await
         .unwrap();
     assert_eq!(count, 1);

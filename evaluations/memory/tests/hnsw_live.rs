@@ -1,5 +1,5 @@
 use evimora_eval::{HnswComparator, HnswComparisonOptions, HnswQuery};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use mool as db;
 use uuid::Uuid;
 
 /// Verifies the comparator proves plan separation and reports high recall on a live pgvector index.
@@ -11,12 +11,14 @@ async fn compares_forced_exact_and_hnsw_paths() {
     let Some(database_url) = std::env::var("EVIMORA_EVAL_DATABASE_URL").ok() else {
         return;
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&database_url)
+    let mut conf = db::DbConf::from_url(&database_url).expect("valid fixture URL");
+    conf.min_connections = 0;
+    conf.max_connections = 4;
+    conf.lazy = false;
+    let mut pool = db::DbPool::from_conf(&conf)
         .await
         .expect("disposable PostgreSQL must accept connections");
-    create_fixture(&pool).await;
+    create_fixture(&mut pool).await;
     let queries = fixture_queries();
     let comparison = HnswComparator::new(pool)
         .compare(
@@ -49,9 +51,9 @@ async fn write_comparison(comparison: &evimora_eval::HnswComparison) {
         .expect("comparison output should be writable");
 }
 
-async fn create_fixture(pool: &PgPool) {
+async fn create_fixture(pool: &mut db::DbPool) {
     for statement in fixture_schema() {
-        sqlx::query(statement)
+        db::query(statement)
             .execute(pool)
             .await
             .expect("fixture schema statement should succeed");
@@ -59,7 +61,7 @@ async fn create_fixture(pool: &PgPool) {
     for index in 0..500_u32 {
         insert_memory(pool, index).await;
     }
-    sqlx::query(
+    db::query(
         "CREATE INDEX evimora_memories_current_embedding_idx ON evimora_memories \
          USING HNSW ((embedding::vector(3)) vector_cosine_ops) \
          WHERE stale = FALSE AND current_for_retrieval = TRUE",
@@ -67,7 +69,7 @@ async fn create_fixture(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("HNSW fixture index should be created");
-    sqlx::query("ANALYZE evimora_memories")
+    db::query("ANALYZE evimora_memories")
         .execute(pool)
         .await
         .expect("fixture statistics should be refreshed");
@@ -82,21 +84,21 @@ fn fixture_schema() -> [&'static str; 4] {
     ]
 }
 
-async fn insert_memory(pool: &PgPool, index: u32) {
+async fn insert_memory(pool: &mut db::DbPool, index: u32) {
     if index == 0 {
-        sqlx::query("INSERT INTO evimora_profile (id, embedding_dimensions) VALUES (1, 3)")
+        db::query("INSERT INTO evimora_profile (id, embedding_dimensions) VALUES (1, 3)")
             .execute(pool)
             .await
             .expect("profile fixture should be inserted");
     }
     let vector = format_vector(&fixture_vector(index));
-    sqlx::query(
+    db::query(
         "INSERT INTO evimora_memories \
          (id, user_key, agent_key, embedding, stale, current_for_retrieval) \
-         VALUES ($1, 'eval-user', 'eval-agent', CAST($2 AS vector(3)), FALSE, TRUE)",
+         VALUES (:id, 'eval-user', 'eval-agent', CAST(:embedding AS vector(3)), FALSE, TRUE)",
     )
-    .bind(Uuid::now_v7())
-    .bind(vector)
+    .bind("id", Uuid::now_v7())
+    .bind("embedding", vector)
     .execute(pool)
     .await
     .expect("memory fixture should be inserted");

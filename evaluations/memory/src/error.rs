@@ -40,7 +40,7 @@ pub enum EvaluationError {
     MemoryValue(#[from] evimora::MemoryError),
     /// PostgreSQL or pgvector execution failed.
     #[error("PostgreSQL evaluation failed: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] mool::DbError),
     /// PostgreSQL used a plan that cannot prove the requested comparison path.
     #[error("unexpected PostgreSQL plan for {mode}: {message}")]
     UnexpectedPlan {

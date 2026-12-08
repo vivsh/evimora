@@ -13,6 +13,7 @@ impl<S: ReconciliationStore> MemoryManager<S> {
         scope: &S::Scope,
         memory_ids: &[S::MemoryId],
     ) -> Result<(), MemoryManagerError<S::Error>> {
+        self.require_embedder()?;
         let provider = self
             .reconciler
             .as_ref()
@@ -152,8 +153,8 @@ fn validate_decisions<Id: Clone + Ord, C>(
             new.contains(&decision.from_memory_id) && old.contains(&decision.to_memory_id);
         let reverse =
             old.contains(&decision.from_memory_id) && new.contains(&decision.to_memory_id);
-        if !(forward || reverse)
-            || (!forward && matches!(decision.outcome, ReconciliationOutcome::Supersedes { .. }))
+        if !forward
+            && (!reverse || matches!(decision.outcome, ReconciliationOutcome::Supersedes { .. }))
             || !seen.insert(pair(decision))
         {
             return Err("invalid or duplicate reconciliation pair".into());

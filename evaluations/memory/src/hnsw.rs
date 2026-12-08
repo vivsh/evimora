@@ -1,8 +1,8 @@
 use std::{collections::BTreeSet, time::Instant};
 
+use mool as db;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::EvaluationError;
@@ -119,12 +119,12 @@ pub struct HnswComparison {
 /// PostgreSQL comparator that proves both execution paths before measuring recall.
 #[derive(Clone)]
 pub struct HnswComparator {
-    pool: PgPool,
+    pool: db::DbPool,
 }
 
 impl HnswComparator {
     /// Creates a comparator over an already migrated Evimora database.
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(pool: db::DbPool) -> Self {
         Self { pool }
     }
 
@@ -162,21 +162,19 @@ impl HnswComparator {
     }
 
     async fn embedding_dimensions(&self) -> Result<usize, EvaluationError> {
-        let value: i32 =
-            sqlx::query_scalar("SELECT embedding_dimensions FROM evimora_profile WHERE id = 1")
-                .fetch_one(&self.pool)
-                .await?;
+        let value: i32 = db::query("SELECT embedding_dimensions FROM evimora_profile WHERE id = 1")
+            .scalar(&mut self.pool.clone())
+            .await?;
         usize::try_from(value).map_err(|_| configuration("embedding dimensions are invalid"))
     }
 
     async fn database_versions(&self) -> Result<(String, String), EvaluationError> {
-        let postgres = sqlx::query_scalar("SELECT version()")
-            .fetch_one(&self.pool)
+        let postgres = db::query("SELECT version()")
+            .scalar(&mut self.pool.clone())
             .await?;
-        let pgvector =
-            sqlx::query_scalar("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
-                .fetch_one(&self.pool)
-                .await?;
+        let pgvector = db::query("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+            .scalar(&mut self.pool.clone())
+            .await?;
         Ok((postgres, pgvector))
     }
 
@@ -216,12 +214,8 @@ impl HnswComparator {
         configure_path(&mut transaction, path, options).await?;
         let sql = format!("EXPLAIN (FORMAT JSON) {}", search_sql(dimensions));
         let vector = query_vector(query)?;
-        let plan = sqlx::query_scalar::<_, JsonValue>(&sql)
-            .bind(&query.user_key)
-            .bind(&query.agent_key)
-            .bind(&vector)
-            .bind(i64::from(options.k))
-            .fetch_one(&mut *transaction)
+        let plan = bind_query(&sql, query, &vector, options.k)
+            .scalar(&mut transaction)
             .await?;
         transaction.rollback().await?;
         Ok(plan)
@@ -294,11 +288,14 @@ impl HnswComparator {
         let vector = query_vector(query)?;
         let started = Instant::now();
         let ids = bind_query(&sql, query, &vector, options.k)
-            .fetch_all(&mut *transaction)
+            .all::<(Uuid,)>(&mut transaction)
             .await?;
         let latency_us = elapsed_us(started);
         transaction.rollback().await?;
-        Ok(Execution { ids, latency_us })
+        Ok(Execution {
+            ids: ids.into_iter().map(|(id,)| id).collect(),
+            latency_us,
+        })
     }
 }
 
@@ -334,20 +331,20 @@ struct MeasuredQuery {
 }
 
 async fn configure_path(
-    transaction: &mut Transaction<'_, Postgres>,
+    transaction: &mut db::DbTransaction<'_>,
     path: SearchPath,
     options: HnswComparisonOptions,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), db::DbError> {
     match path {
         SearchPath::Exact => {
-            sqlx::query("SET LOCAL enable_indexscan = off")
-                .execute(&mut **transaction)
+            db::query("SET LOCAL enable_indexscan = off")
+                .execute(transaction)
                 .await?;
-            sqlx::query("SET LOCAL enable_indexonlyscan = off")
-                .execute(&mut **transaction)
+            db::query("SET LOCAL enable_indexonlyscan = off")
+                .execute(transaction)
                 .await?;
-            sqlx::query("SET LOCAL enable_bitmapscan = off")
-                .execute(&mut **transaction)
+            db::query("SET LOCAL enable_bitmapscan = off")
+                .execute(transaction)
                 .await?;
         }
         SearchPath::Hnsw => configure_hnsw(transaction, options).await?,
@@ -356,29 +353,29 @@ async fn configure_path(
 }
 
 async fn configure_hnsw(
-    transaction: &mut Transaction<'_, Postgres>,
+    transaction: &mut db::DbTransaction<'_>,
     options: HnswComparisonOptions,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SET LOCAL enable_seqscan = off")
-        .execute(&mut **transaction)
+) -> Result<(), db::DbError> {
+    db::query("SET LOCAL enable_seqscan = off")
+        .execute(transaction)
         .await?;
     set_local(transaction, "hnsw.ef_search", options.ef_search).await?;
     set_local(transaction, "hnsw.max_scan_tuples", options.max_scan_tuples).await?;
-    sqlx::query("SELECT set_config('hnsw.iterative_scan', 'strict_order', true)")
-        .execute(&mut **transaction)
+    db::query("SELECT set_config('hnsw.iterative_scan', 'strict_order', true)")
+        .execute(transaction)
         .await?;
     Ok(())
 }
 
 async fn set_local(
-    transaction: &mut Transaction<'_, Postgres>,
+    transaction: &mut db::DbTransaction<'_>,
     name: &str,
     value: u32,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT set_config($1, $2, true)")
-        .bind(name)
-        .bind(value.to_string())
-        .execute(&mut **transaction)
+) -> Result<(), db::DbError> {
+    db::query("SELECT set_config(:name, :value, true)")
+        .bind("name", name.to_owned())
+        .bind("value", value.to_string())
+        .execute(transaction)
         .await?;
     Ok(())
 }
@@ -386,23 +383,18 @@ async fn set_local(
 fn search_sql(dimensions: usize) -> String {
     format!(
         "SELECT id FROM evimora_memories \
-         WHERE user_key = $1 AND agent_key = $2 AND stale = FALSE \
+         WHERE user_key = :user_key AND agent_key = :agent_key AND stale = FALSE \
          AND current_for_retrieval = TRUE \
-         ORDER BY embedding::vector({dimensions}) <=> $3::vector({dimensions}), id LIMIT $4"
+         ORDER BY embedding::vector({dimensions}) <=> :embedding::vector({dimensions}), id LIMIT :limit"
     )
 }
 
-fn bind_query<'q>(
-    sql: &'q str,
-    query: &'q HnswQuery,
-    vector: &'q str,
-    k: u32,
-) -> sqlx::query::QueryScalar<'q, Postgres, Uuid, sqlx::postgres::PgArguments> {
-    sqlx::query_scalar(sql)
-        .bind(&query.user_key)
-        .bind(&query.agent_key)
-        .bind(vector)
-        .bind(i64::from(k))
+fn bind_query(sql: &str, query: &HnswQuery, vector: &str, k: u32) -> db::RawQuery {
+    db::query(sql)
+        .bind("user_key", query.user_key.clone())
+        .bind("agent_key", query.agent_key.clone())
+        .bind("embedding", vector.to_owned())
+        .bind("limit", i64::from(k))
 }
 
 fn query_vector(query: &HnswQuery) -> Result<String, EvaluationError> {

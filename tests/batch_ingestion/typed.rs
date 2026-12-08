@@ -28,14 +28,26 @@ async fn mixed_content_with_cross_message_context() {
         {"evidence_index":1,"content":{"type":"LivesIn","value":{"person":"The user's sister","city":"Pune"}},"kind":"fact"},
         {"evidence_index":0,"content":{"type":"Text","value":"The user has a sister."},"kind":"fact"}
     ],"summary":"The user's sister lives in Pune."});
-    let extractor = Extractor::new(vec![output]);
+    let extractor = Extractor::new(vec![output.clone(), output]);
     let memory = MemoryManager::builder(store)
         .memory_extractor(extractor.clone())
         .embedding_provider(Embedder::default())
         .build()
         .await
         .unwrap();
+    let preview = memory
+        .ingest_many(&sources)
+        .summary(64)
+        .preview()
+        .await
+        .unwrap();
     let result = memory.ingest_many(&sources).summary(64).await.unwrap();
+    let page = memory.list(&1, ListRequest::new()).await.unwrap();
+    assert_eq!(page.items[1].content, preview.memories[0].content);
+    assert_eq!(
+        page.items[1].evidence_id,
+        sources[preview.memories[0].evidence_index].id
+    );
     assert_eq!(result.memory_ids, ["7:0", "8:0"]);
     let found = memory.search(&1, "Pune").await.unwrap();
     let context = context::ContextAssembler::compact()

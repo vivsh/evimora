@@ -149,7 +149,8 @@ async fn score(args: ScoreArgs) -> Result<(), evimora_eval::EvaluationError> {
 
 async fn hnsw(args: HnswArgs) -> Result<(), evimora_eval::EvaluationError> {
     let queries: Vec<HnswQuery> = read_json(args.queries).await?;
-    let pool = sqlx::PgPool::connect(&args.database_url).await?;
+    let conf = mool::DbConf::from_url(&args.database_url)?;
+    let pool = mool::DbPool::from_conf(&conf).await?;
     let options = HnswComparisonOptions {
         k: args.k,
         ef_search: args.ef_search,

@@ -21,9 +21,50 @@ pub struct Ingest<'a, S: MemoryStore> {
     pub(super) manager: &'a MemoryManager<S>,
     pub(super) evidences: &'a [S::Evidence],
     pub(super) summary_max_bytes: Option<usize>,
+    pub(super) previous_summary: Option<&'a str>,
 }
 
-impl<S: MemoryStore> Ingest<'_, S> {
+impl<'a, S: MemoryStore> Ingest<'a, S> {
+    /// Extracts validated typed claims and an optional summary without store access or embeddings.
+    /// Every supplied source is eligible, even if already ingested. The caller must authorize
+    /// sources before sending them to providers; store identity/scope/lifecycle checks do not run.
+    /// No IDs or completion records are allocated. A later ingestion rechecks completion and may differ.
+    pub async fn preview(
+        self,
+    ) -> Result<crate::Extraction<S::Content>, MemoryManagerError<S::Error>> {
+        self.manager
+            .preview_ingestion(
+                self.evidences,
+                self.summary_max_bytes,
+                self.previous_summary,
+                false,
+            )
+            .await
+    }
+
+    /// Previews accepted sources using the same completion lookup as ingestion, without writes
+    /// or embeddings. Completed sources remain context only, including zero-claim completions.
+    /// All-completed batches still generate a requested summary; otherwise extraction is skipped.
+    pub async fn preview_unprocessed(
+        self,
+    ) -> Result<crate::Extraction<S::Content>, MemoryManagerError<S::Error>> {
+        self.manager
+            .preview_ingestion(
+                self.evidences,
+                self.summary_max_bytes,
+                self.previous_summary,
+                true,
+            )
+            .await
+    }
+
+    /// Borrow prior continuity context, never evidence or a claim source.
+    /// Requires a summary request; blank or oversized context fails when awaited.
+    pub fn previous_summary(mut self, summary: Option<&'a str>) -> Self {
+        self.previous_summary = summary;
+        self
+    }
+
     /// Requests a required, nonblank summary of the entire input batch.
     /// Zero is rejected before store/provider work; the summary is never stored by Evimora.
     pub fn summary(mut self, max_bytes: usize) -> Self {
@@ -37,10 +78,11 @@ impl<'a, S: MemoryStore> IntoFuture for Ingest<'a, S> {
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        Box::pin(
-            self.manager
-                .run_ingestion(self.evidences, self.summary_max_bytes),
-        )
+        Box::pin(self.manager.run_ingestion(
+            self.evidences,
+            self.summary_max_bytes,
+            self.previous_summary,
+        ))
     }
 }
 
@@ -57,6 +99,7 @@ impl<S: MemoryStore> MemoryManager<S> {
             manager: self,
             evidences,
             summary_max_bytes: None,
+            previous_summary: None,
         }
     }
 }

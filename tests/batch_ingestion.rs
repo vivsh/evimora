@@ -1,6 +1,14 @@
 //! End-to-end batch ownership, request-local summary, and cached-retry acceptance.
+#[path = "batch_ingestion/completion_preview.rs"]
+mod completion_preview;
 #[path = "batch_ingestion/fixtures.rs"]
 mod fixtures;
+#[path = "batch_ingestion/listing.rs"]
+mod listing;
+#[path = "batch_ingestion/preview.rs"]
+mod preview;
+#[path = "batch_ingestion/preview_validation.rs"]
+mod preview_validation;
 #[path = "batch_ingestion/recovery.rs"]
 mod recovery;
 #[path = "batch_ingestion/typed.rs"]

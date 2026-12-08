@@ -1,9 +1,8 @@
 use chrono::{DateTime, Utc};
 use mool as db;
+use mool::types::Vector;
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
-
-use super::vector::PgVector;
 
 #[derive(Debug, Clone, db::Model)]
 #[table(name = "evimora_evidence")]
@@ -45,7 +44,7 @@ pub(crate) struct MemoryRow {
     pub temporal_precision: String,
     pub temporal_state: String,
     #[column(type = "vector")]
-    pub embedding: PgVector,
+    pub embedding: Vector,
     #[column(type = "jsonb")]
     pub metadata: JsonValue,
     pub created_at: DateTime<Utc>,

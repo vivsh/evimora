@@ -1,11 +1,14 @@
 use super::super::*;
 use crate::postgres::MemoryId;
 
-fn pool() -> db::DbPool {
-    let sqlx_pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://localhost/evimora_recall_test")
-        .expect("valid lazy PostgreSQL URL");
-    db::DbPool::from_pool(sqlx_pool)
+async fn pool() -> db::DbPool {
+    let conf = db::DbConf {
+        url: "postgres://localhost/evimora_recall_test".into(),
+        ..db::DbConf::default()
+    };
+    db::DbPool::from_conf(&conf)
+        .await
+        .expect("valid lazy PostgreSQL URL")
 }
 
 fn receipt() -> RecallReceipt<(String, String), MemoryId> {
@@ -60,7 +63,7 @@ fn event_insert_plan_uses_scoped_conflict_identity() {
 /// Verifies builder errors accumulate until the asynchronous terminal method.
 #[tokio::test]
 async fn builder_accumulates_configuration_errors() {
-    let result = RecallStore::builder(pool())
+    let result = RecallStore::builder(pool().await)
         .retention(Duration::zero())
         .use_decay_half_life(Duration::zero())
         .retrieved_sampling(f64::NAN)
@@ -76,7 +79,7 @@ async fn builder_accumulates_configuration_errors() {
 /// Verifies the default recorder creates no durable retrieved rows.
 #[tokio::test]
 async fn default_recorder_disables_retrieved_events() {
-    let store = RecallStore::builder(pool())
+    let store = RecallStore::builder(pool().await)
         .build()
         .await
         .expect("default store");
@@ -89,7 +92,7 @@ async fn default_recorder_disables_retrieved_events() {
 /// Verifies a recorder rejects a valid batch from another application scope.
 #[tokio::test]
 async fn recorder_rejects_cross_scope_batches_before_database_access() {
-    let store = RecallStore::builder(pool())
+    let store = RecallStore::builder(pool().await)
         .build()
         .await
         .expect("default store");
@@ -105,7 +108,7 @@ async fn recorder_rejects_cross_scope_batches_before_database_access() {
 /// Verifies recorder event bounds are enforced before opening a transaction.
 #[tokio::test]
 async fn recorder_rejects_oversized_batches_before_database_access() {
-    let store = RecallStore::builder(pool())
+    let store = RecallStore::builder(pool().await)
         .max_record_batch(1)
         .retrieved_sampling(1.0)
         .build()

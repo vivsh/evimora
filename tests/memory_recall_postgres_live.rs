@@ -1,6 +1,9 @@
 #![cfg(feature = "recall-postgres")]
 
-use std::str::FromStr;
+#[path = "support/postgres.rs"]
+mod postgres;
+
+use mool as db;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -86,7 +89,7 @@ impl MemoryReconciler<MemoryId> for Reconciler {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, db::Record)]
 struct StatsSnapshot {
     sampled_retrieved_count: i64,
     estimated_retrieved_count: f64,
@@ -99,7 +102,7 @@ struct StatsSnapshot {
 }
 
 struct TestDatabase {
-    pool: sqlx::PgPool,
+    pool: db::DbPool,
     schema: String,
 }
 
@@ -112,7 +115,6 @@ impl TestDatabase {
     /// Removes the isolated schema after all handles using it have been dropped.
     async fn cleanup(self) {
         execute_sql(&self.pool, &format!("DROP SCHEMA {} CASCADE", self.schema)).await;
-        self.pool.close().await;
     }
 }
 
@@ -318,7 +320,7 @@ async fn optional_recall_schema_preserves_memory_and_search() {
 
 /// Records every supported positive observation twice and checks conflict-ignore idempotency.
 async fn assert_exact_telemetry(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
     tracked: &evimora::TrackedSearch<(String, String), MemoryId, EvidenceId>,
     correction_evidence_id: EvidenceId,
 ) {
@@ -346,7 +348,7 @@ async fn assert_exact_telemetry(
 
 /// Proves an invalid correction rolls back a valid sibling event in the same bulk statement.
 async fn assert_invalid_correction_is_atomic(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
     tracked: &evimora::TrackedSearch<(String, String), MemoryId, EvidenceId>,
     foreign_evidence_id: EvidenceId,
 ) {
@@ -362,7 +364,7 @@ async fn assert_invalid_correction_is_atomic(
 
 /// Records a valid correction, then proves correction-evidence deletion cascades it.
 async fn assert_correction_cascade(
-    pool: &sqlx::PgPool,
+    pool: &db::DbPool,
     manager: &MemoryManager<PostgresStore>,
     tracked: &evimora::TrackedSearch<(String, String), MemoryId, EvidenceId>,
     evidence_id: EvidenceId,
@@ -394,7 +396,7 @@ async fn run_concurrent_aggregation(store: &RecallStore) -> u64 {
 }
 
 /// Checks rebuild equality, then confirms retention removes both events and derived stats.
-async fn assert_rebuild_and_retention(pool: &sqlx::PgPool, store: &RecallStore, memory_id: Uuid) {
+async fn assert_rebuild_and_retention(pool: &db::DbPool, store: &RecallStore, memory_id: Uuid) {
     let before = read_stats(pool, memory_id).await.unwrap();
     assert_eq!(before.used_count, 2);
     assert_eq!(store.rebuild_scope_stats(USER, AGENT).await.unwrap(), 1);
@@ -443,22 +445,19 @@ async fn ingest_claim(
 }
 
 /// Builds deterministic providers against the migrated live schema.
-async fn test_manager(pool: &sqlx::PgPool) -> MemoryManager<PostgresStore> {
-    MemoryManager::builder(PostgresStore::new(
-        mool::DbPool::from_pool(pool.clone()),
-        memory_profile(),
-    ))
-    .memory_extractor(StaticExtractor)
-    .embedding_provider(Embedder)
-    .reconciler(Reconciler)
-    .build()
-    .await
-    .unwrap()
+async fn test_manager(pool: &db::DbPool) -> MemoryManager<PostgresStore> {
+    MemoryManager::builder(PostgresStore::new(pool.clone(), memory_profile()))
+        .memory_extractor(StaticExtractor)
+        .embedding_provider(Embedder)
+        .reconciler(Reconciler)
+        .build()
+        .await
+        .unwrap()
 }
 
 /// Builds recall maintenance with full retrieval sampling for exact test counts.
-async fn test_recall_store(pool: &sqlx::PgPool) -> RecallStore {
-    RecallStore::builder(mool::DbPool::from_pool(pool.clone()))
+async fn test_recall_store(pool: &db::DbPool) -> RecallStore {
+    RecallStore::builder(pool.clone())
         .retrieved_sampling(1.0)
         .build()
         .await
@@ -476,32 +475,27 @@ async fn test_database() -> TestDatabase {
 async fn empty_test_database() -> TestDatabase {
     let database_url = std::env::var("MEMORY_POSTGRES_DATABASE_URL")
         .expect("MEMORY_POSTGRES_DATABASE_URL must select an isolated test database");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
+    let admin = postgres::connect(&database_url, 1, &[]).await.unwrap();
     let schema = format!("evimora_recall_test_{}", Uuid::now_v7().simple());
     execute_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
     drop(admin);
-    let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
-        .unwrap()
-        .options([("search_path", format!("{schema},public"))]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = postgres::connect(
+        &database_url,
+        8,
+        &[("search_path", &format!("{schema},public"))],
+    )
+    .await
+    .unwrap();
     TestDatabase { pool, schema }
 }
 
 /// Executes every statement in the generated, explicitly reviewed migration.
-async fn apply_migration(pool: &sqlx::PgPool) {
+async fn apply_migration(pool: &db::DbPool) {
     apply_statements(pool, &migration_sql()).await;
 }
 
 /// Applies an already reviewed migration stage in declaration order.
-async fn apply_statements(pool: &sqlx::PgPool, statements: &[String]) {
+async fn apply_statements(pool: &db::DbPool, statements: &[String]) {
     for statement in statements {
         execute_sql(pool, statement).await;
     }
@@ -582,35 +576,35 @@ fn reviewed_migration(
 }
 
 /// Loads the complete derived statistics row used by behavioral assertions.
-async fn read_stats(pool: &sqlx::PgPool, memory_id: Uuid) -> Option<StatsSnapshot> {
-    sqlx::query_as::<_, StatsSnapshot>(
+async fn read_stats(pool: &db::DbPool, memory_id: Uuid) -> Option<StatsSnapshot> {
+    db::query(
         "SELECT sampled_retrieved_count, estimated_retrieved_count, accepted_count, \
          used_count, dismissed_count, corrected_count, last_used_at, decayed_use_mass \
-         FROM evimora_recall_stats WHERE memory_id = $1",
+         FROM evimora_recall_stats WHERE memory_id = :memory_id",
     )
-    .bind(memory_id)
-    .fetch_optional(pool)
+    .bind("memory_id", memory_id)
+    .first::<StatsSnapshot>(&mut pool.clone())
     .await
     .unwrap()
 }
 
-async fn event_count(pool: &sqlx::PgPool) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM evimora_recall_events")
-        .fetch_one(pool)
+async fn event_count(pool: &db::DbPool) -> i64 {
+    db::query("SELECT COUNT(*) FROM evimora_recall_events")
+        .scalar(&mut pool.clone())
         .await
         .unwrap()
 }
 
-async fn events_for_recall(pool: &sqlx::PgPool, recall_id: RecallId) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM evimora_recall_events WHERE recall_id = $1")
-        .bind(recall_id.as_uuid())
-        .fetch_one(pool)
+async fn events_for_recall(pool: &db::DbPool, recall_id: RecallId) -> i64 {
+    db::query("SELECT COUNT(*) FROM evimora_recall_events WHERE recall_id = :recall_id")
+        .bind("recall_id", recall_id.as_uuid())
+        .scalar(&mut pool.clone())
         .await
         .unwrap()
 }
 
-async fn execute_sql(pool: &sqlx::PgPool, sql: &str) {
-    sqlx::query(sql).execute(pool).await.unwrap();
+async fn execute_sql(pool: &db::DbPool, sql: &str) {
+    db::query(sql).execute(&mut pool.clone()).await.unwrap();
 }
 
 /// Attaches a caller-owned native-scope receipt without adding retrieval writes.

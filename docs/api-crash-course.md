@@ -52,6 +52,8 @@ migrations or start background workers.
 | `Memory<Id, EvidenceId, Content = String>` | A persisted typed claim with native identity and provenance. |
 | `Scope` | The application-defined partition to search or reconcile. |
 | `SearchResult` | A memory plus relevance, support and conflict annotations. |
+| `ListRequest<Cursor>` | Bounded inventory request with sort, exclusive native cursor and stale policy. |
+| `MemoryPage<M, Cursor>` | Existing typed memories plus optional continuation; no scores or total count. |
 
 One evidence unit produces zero or more claims. Each claim belongs to one
 evidence unit. Separate claims can corroborate the same logical fact.
@@ -138,9 +140,154 @@ The optional summary is plain evidence-summary text, not a rendered list of
 claims. With `.summary(max_bytes)`, it must be present, nonblank and within the
 UTF-8 byte cap. Without that option it must be omitted or null. The caller owns
 its persistence and use with Pravah's history preparer; Evimora has no Pravah
-dependency and never embeds/indexes/stores this summary. No previous summary
-is accepted or implicitly updated. The caller chooses its history window and
-handles any rolling-summary policy itself.
+dependency and never embeds/indexes/stores this summary. Use
+`.previous_summary(Some(text))` with `.summary(...)` for borrowed continuity;
+it is never evidence or a source for new claims. The caller chooses its history
+window and owns rolling-summary persistence.
+
+### Preview extraction
+
+```rust,ignore
+let preview = memory.ingest_many(&selected_messages)
+    .summary(2048)
+    .previous_summary(saved_summary.as_deref())
+    .preview().await?;
+// Extraction<Content> { memories, summary }
+// claim.evidence_index refers to selected_messages; there are no committed IDs.
+```
+
+Works on single ingestion too, with optional summary. Fresh `.preview()` shares extraction,
+schema/size/temporal validation and entity enrichment, but never calls the store
+or embedding provider. All supplied sources are eligible, including unsaved or
+already processed sources. The caller must authorize inputs and check their
+identity/scope; preview has no access to store lifecycle or duplicate checks.
+The manager builder still validates storage compatibility. A later ingestion
+rechecks completion and may extract again; preview is not a staged commit or a completion marker.
+
+Use `.preview_unprocessed()` on the same request for completion-aware preview of
+accepted evidence. It uses live ingestion's source validation and completion lookup.
+Processed sources, including successful zero-claim extraction, remain available
+for interpretation/summary but cannot establish new claims. If all sources are
+processed, `.summary(...)` still calls the extractor with empty `extract_indices`;
+without a summary request, no provider call is needed.
+PostgreSQL's accepted-source lookup retains its existing short row-locking
+transaction, completed before extraction. Use `preview_sources` below when the
+database connection itself must enforce read-only transactions.
+
+### YouBeMe compaction preview
+
+Build an embedding-free manager with the same extractor, limits, content type,
+and optional entity enrichment as the live manager:
+
+```rust,ignore
+let previewer = MemoryManager::builder(postgres_store)
+    .memory_extractor(extractor)
+    .limits(live_limits)
+    .build_preview().await?;
+
+// Caller authorizes the conversation/messages and selects the compaction window.
+// Reuse the exact submission construction used by live acceptance.
+let submissions = messages.iter().map(|message| {
+    let key = format!("youbeme.message.v1:{}:{}", conversation_id, message.id);
+    let content = serde_json::to_string(&serde_json::json!({
+        "role": message.role,
+        "content": message.content,
+    }))?;
+    Ok(EvidenceSubmission::new(key, content)?
+        .with_observed_at(message.created_at))
+}).collect::<Result<Vec<_>, ApplicationError>>()?;
+
+let extraction = previewer.preview_sources(&authorized_scope, &submissions)
+    .summary(summary_byte_limit)
+    .previous_summary(saved_summary.as_deref())
+    .await?;
+// extraction.memories[i].evidence_index indexes submissions.
+// extraction.summary is caller-owned; display/use it in the history preparer.
+```
+
+`preview_sources` is lazy and returns the existing validated `Extraction<Content>`.
+It resolves source keys/completion without acceptance or fabricated `StoredEvidence`
+IDs. PostgreSQL rejects changed content under the same scoped key, duplicates,
+invalid metadata/scope, and stale evidence. Unaccepted sources must supply an
+explicit observation time. Existing sources retain their stored observation time,
+just as repeated acceptance does. New times use PostgreSQL/SQLx microsecond
+precision, matching the subsequent accepted record. Only the selected sources are evidence; pass
+the prior summary separately, unchanged, as continuity context.
+
+The PostgreSQL lookup is one scoped SELECT; no transaction spans provider calls.
+Preview may call extraction and configured entity enrichment, but never embeds,
+publishes, marks completion, reconciles, advances revisions, or repairs projections.
+It does not check or authorize original YouBeMe message ownership on the caller's
+behalf. Use the same application normalization/authorization and source selection
+as live compaction; don't reconstruct messages from a summary.
+
+`build_preview()` requires `S: PreviewStore`, rejects a supplied embedding provider,
+and reads/validates the configured store's schema/content profile. It does not
+initialize embeddings or download models, but is not an offline PostgreSQL builder.
+The result is still `MemoryManager<S>`: both preview terminals and inventory work;
+live ingestion, search, and reconciliation fail before I/O/provider quota. Normal
+`build()` still requires an embedder and validates its runtime profile. No schema
+change or new hosted-provider client is required.
+
+For custom stores, the optional `PreviewStore` extension adds `type Submission`,
+`validate_preview(&ContentProfile)`, and
+`resolve_preview(&Scope, &[Submission]) -> Vec<ResolvedEvidence<'_>>` (async).
+Each resolved view borrows submitted content and holds a canonical observation
+time plus `completed: bool` for that operation only. The store owns scope/source
+validation and completion; the manager owns extraction. Existing `MemoryStore`
+implementations need no changes unless opting into this capability.
+
+Preview and ingestion share request construction, validation, eligibility rules,
+summary forwarding and entity enrichment. Equivalent source/completion state and
+provider configuration produce equivalent requests—not guaranteed identical LLM
+output. A preview is a read snapshot, not a reservation: concurrent acceptance,
+deletion or completion can change live ingestion. Live ingestion additionally
+requires accepted evidence, validates its identity and atomically publishes claims
+and completion; only it performs embeddings. Opaque submission content is checked
+against manager byte limits after read-only resolution, before any provider call.
+
+### Browse the memory inventory
+
+```rust,ignore
+use evimora::{ListRequest, MemorySort};
+let sort = MemorySort::CreatedAtDesc;
+let first = memory.list(&scope, ListRequest::new().sort(sort).limit(50)).await?;
+if let Some(cursor) = first.next_cursor {
+    let next = memory.list(&scope, ListRequest::new().sort(sort).limit(50).after(cursor)).await?;
+}
+```
+
+Listing returns `MemoryPage<Memory<Id, EvidenceId, Content>, Cursor>` without
+providers, mutations, scores, recall recording or conflict expansion. It
+includes individual corroborated/superseded claims; stale claims require
+`.include_stale(true)`. Defaults are 50 items and stale exclusion; valid limits
+are 1–1,000. `MemoryStore` now requires a native `Cursor` type and `list()`.
+Stores enforce scope, source validity and the requested immutable ordering on every
+page. `MemorySort` offers `IdAsc` (default), `IdDesc`, `CreatedAtAsc`, and
+`CreatedAtDesc`. Claim creation time is neither source observation time nor commit
+ordering. Timestamp ties use native ID in the same direction. The ID ordering is
+backend-native: PostgreSQL compares UUIDs; example chat stores use their underlying
+composite identity, not lexical order of its display string. Custom stores without
+claim creation timestamps reject time sorting explicitly.
+
+PostgreSQL now uses `postgres::MemoryCursor` instead of a bare `MemoryId`:
+`Id(MemoryId)` for ID sorts, or `CreatedAt { created_at, id }` for time sorts.
+The cursor owns an immutable position retained by the caller, not manager state.
+Pass back `next_cursor` unchanged; a cursor for the wrong sort field is rejected.
+Direction is part of the traversal contract, not encoded in the cursor: changing
+it requires starting again without a cursor. No total count or cross-page snapshot
+is promised. Keep scope, sort and stale policy unchanged; deletion of the cursor row
+does not prevent continuation. Direct `store.list(&scope, &request)` needs no
+provider configuration.
+
+The existing scope/ID index supports ID sorting both ways. Time sorting uses
+already stored `created_at` but may require sorting matching scoped rows; the
+result limit does not cap that database work. No schema change is required for
+correctness and none is applied automatically. For large inventories, review an
+index on `(user_key, agent_key, created_at, id)` with your application's query plans.
+When updating custom stores, honor `request.sort` or return an explicit unsupported
+request error. Existing builder calls default to `IdAsc`, as do serialized requests
+that omit `sort`; Rust struct literals now need the field.
 
 Within an application's `HistoryPreparer::prepare`, after mapping a nonempty
 completed prefix to the original evidence records:
@@ -187,7 +334,7 @@ the query and extract query entities; reranking runs only when requested.
 
 ## 4. Storage: your integration boundary
 
-`MemoryStore` chooses six associated types. For example:
+`MemoryStore` chooses seven associated types. For example:
 
 ```rust,ignore
 // Associated types inside an application's MemoryStore implementation:
@@ -196,6 +343,7 @@ type Evidence   = ChatSegment;
 type Scope      = Uuid;
 type EvidenceId = i64;
 type MemoryId   = String;
+type Cursor     = (i64, u32); // Store-owned immutable ordering, not necessarily the memory ID.
 type Error      = StoreError;
 ```
 
@@ -207,6 +355,7 @@ Its operations are:
 | `load_ingestions(&evidences)` | Validate all source snapshots and scopes; return one `None` or `Some(ids)` per input. `Some([])` is completed. |
 | `publish(&evidences, &prepared)` | Revalidate every source and atomically publish incomplete owners; return one ID vector per input, including existing claims. |
 | `search()` | Execute scoped retrieval with the requested semantics. |
+| `list(scope, request)` | Read a bounded inventory page, including non-current claims, without providers or mutations. |
 
 The manager passes operation-local values:
 

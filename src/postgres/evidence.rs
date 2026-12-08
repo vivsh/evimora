@@ -3,6 +3,24 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+/// Matches SQLx's PostgreSQL timestamp encoding: signed microseconds from 2000-01-01.
+/// Round-trip normalization keeps unaccepted preview and later accepted evidence equivalent,
+/// including timestamps before the PostgreSQL epoch and sub-microsecond source precision.
+pub(super) fn postgres_observed_at(
+    observed_at: DateTime<Utc>,
+) -> Result<DateTime<Utc>, super::PostgresStoreError> {
+    let invalid =
+        || super::PostgresStoreError::InvalidInput("observation time out of range".into());
+    let epoch = DateTime::from_timestamp(946_684_800, 0).ok_or_else(invalid)?;
+    let micros = observed_at
+        .signed_duration_since(epoch)
+        .num_microseconds()
+        .ok_or_else(invalid)?;
+    epoch
+        .checked_add_signed(chrono::Duration::microseconds(micros))
+        .ok_or_else(invalid)
+}
+
 /// Immutable source submitted to the optional PostgreSQL evidence table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceSubmission {
@@ -13,6 +31,27 @@ pub struct EvidenceSubmission {
 }
 
 impl EvidenceSubmission {
+    /// Validates the same immutable submission contract for acceptance and read-only resolution.
+    pub(super) fn validate(
+        &self,
+        scope: &(String, String),
+    ) -> Result<(), super::PostgresStoreError> {
+        if scope.0.trim().is_empty()
+            || scope.1.trim().is_empty()
+            || scope.0.len() > 512
+            || scope.1.len() > 512
+            || self.evidence_key.trim().is_empty()
+            || self.evidence_key.len() > 512
+            || self.content.trim().is_empty()
+            || !self.metadata.is_object()
+        {
+            return Err(super::PostgresStoreError::InvalidInput(
+                "invalid scope, evidence key, content or metadata".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates a submission; blank keys/content and keys exceeding 512 bytes are rejected.
     pub fn new(
         evidence_key: impl Into<String>,

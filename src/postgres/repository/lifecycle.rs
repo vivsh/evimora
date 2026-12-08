@@ -19,9 +19,7 @@ impl MemoryRepository {
                 .exec(transaction)
                 .await?
                 .ok_or(PostgresStoreError::EvidenceNotFound)?;
-        if stored.content_hash != row.content_hash {
-            return Err(PostgresStoreError::EvidenceKeyConflict);
-        }
+        validate_content_hash(&stored.content_hash, &row.content_hash)?;
         Ok((stored, inserted == 1))
     }
 

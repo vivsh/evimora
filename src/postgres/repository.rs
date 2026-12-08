@@ -14,7 +14,6 @@ use super::models::{
     ScopeProjectionPatch, ScopeRevisionPatch,
 };
 use super::projection::{recompute_projection, recompute_projection_ids, relation_neighbourhood};
-use super::vector::PgVector;
 use crate::{
     ExtractedEntity, Memory, MemoryKind, ReconciliationDecision, ReconciliationOutcome,
     TemporalMetadata, TemporalPrecision, TemporalState,
@@ -24,6 +23,8 @@ mod embedded;
 mod error;
 mod ingestion;
 mod lifecycle;
+mod listing;
+mod preview;
 pub use error::PostgresStoreError;
 mod records;
 pub(crate) use records::memory_from_row;
@@ -63,17 +64,6 @@ impl MemoryRepository {
             .exec(&mut pool)
             .await?
             .ok_or(PostgresStoreError::MissingProfile)
-    }
-
-    /// Accepts immutable evidence or returns the existing idempotent row.
-    pub async fn accept_evidence(
-        &self,
-        row: EvidenceRow,
-    ) -> Result<(EvidenceRow, bool), PostgresStoreError> {
-        let mut transaction = self.pool.begin().await?;
-        let result = Self::accept_evidence_in(&mut transaction, row).await?;
-        transaction.commit().await?;
-        Ok(result)
     }
 
     /// Loads one scoped evidence row by its application key.
