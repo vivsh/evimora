@@ -45,19 +45,21 @@ impl<S: MemoryStore> MemoryManager<S> {
         } else {
             None
         };
-        let original = request.clone();
-        if let Some(limit) = request.rerank_candidate_limit {
-            request.limit = limit;
-        }
-        request.rerank_candidate_limit = None;
+        let rerank = request
+            .rerank_candidate_limit
+            .take()
+            .map(|candidate_limit| {
+                let final_limit = std::mem::replace(&mut request.limit, candidate_limit);
+                (request.text.clone(), final_limit)
+            });
         let results = self
             .store
             .search(scope, &PreparedSearch { request, embedding })
             .await
             .map_err(MemoryManagerError::Store)?;
         validation::results(&results, &self.limits).map_err(MemoryManagerError::InvalidInput)?;
-        if original.rerank_candidate_limit.is_some() {
-            self.rerank(&original, results).await
+        if let Some((query, limit)) = rerank {
+            self.rerank(query, limit, results).await
         } else {
             Ok(results)
         }
@@ -97,7 +99,8 @@ impl<S: MemoryStore> MemoryManager<S> {
     /// Applies validated provider ranking and retains every connected conflict counterpart.
     async fn rerank(
         &self,
-        request: &SearchRequest,
+        query: String,
+        limit: u32,
         results: Vec<SearchResult<S::MemoryId, S::EvidenceId, S::Content>>,
     ) -> Result<
         Vec<SearchResult<S::MemoryId, S::EvidenceId, S::Content>>,
@@ -117,12 +120,12 @@ impl<S: MemoryStore> MemoryManager<S> {
             .collect();
         let ranked = provider
             .rerank(RerankRequest {
-                query: request.text.clone(),
+                query,
                 candidates,
-                limit: request.limit,
+                limit,
             })
             .await?;
-        if ranked.len() > request.limit as usize {
+        if ranked.len() > limit as usize {
             return Err(MemoryManagerError::InvalidInput(
                 "rerank result limit exceeded".into(),
             ));

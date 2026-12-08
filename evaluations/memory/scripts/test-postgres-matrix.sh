@@ -29,6 +29,7 @@ for version in "${versions[@]}"; do
     psql "$admin_app_url" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS vector"
     EVIMORA_EVAL_DESTRUCTIVE_FIXTURE=1 CARGO_TARGET_DIR="$target_dir" \
         cargo test --offline --test hnsw_live
+    CARGO_TARGET_DIR="$target_dir" cargo test --offline --test retrieval_live -- --include-ignored
     "$dbharness" down "$active_target" --namespace "$active_namespace"
     active_target=""
     active_namespace=""

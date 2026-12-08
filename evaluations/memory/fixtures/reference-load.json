@@ -1,0 +1,10 @@
+{
+  "seed": 420,
+  "scope_bands": [
+    { "scopes": 9000, "claims_per_scope": 500 },
+    { "scopes": 900, "claims_per_scope": 2000 },
+    { "scopes": 90, "claims_per_scope": 20000 },
+    { "scopes": 10, "claims_per_scope": 100000 }
+  ],
+  "hot_scope_percent": 50
+}

@@ -58,6 +58,26 @@ fn reciprocal_rank_fusion_combines_channels() {
     assert_eq!(fused[0].0, shared);
 }
 
+/// Fused cutoffs preserve deterministic ties and handle the maximum accepted constant.
+#[test]
+fn reciprocal_rank_fusion_preserves_ties_at_cutoff() {
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let third = Uuid::from_u128(3);
+    let fused = reciprocal_rank_fusion(
+        vec![
+            (1.0, vec![third]),
+            (1.0, vec![second, first]),
+            (1.0, vec![first, second]),
+        ],
+        u32::MAX,
+        1,
+    );
+    assert_eq!(fused.len(), 1);
+    assert_eq!(fused[0].0, first);
+    assert!(fused[0].1.is_finite());
+}
+
 /// Verifies every temporal mode selects an explicit bounded predicate.
 #[test]
 fn temporal_modes_have_explicit_predicates() {

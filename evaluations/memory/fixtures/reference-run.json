@@ -1,0 +1,23 @@
+{
+  "request_deadline_ms": 500,
+  "max_in_flight": 4096,
+  "pool_connections": 32,
+  "phases": [
+    { "name": "warmup", "seconds": 300, "searches_per_second": 100 },
+    { "name": "sweep-250", "seconds": 60, "searches_per_second": 250 },
+    { "name": "sweep-500", "seconds": 60, "searches_per_second": 500 },
+    { "name": "sweep-750", "seconds": 60, "searches_per_second": 750 },
+    { "name": "steady", "seconds": 1800, "searches_per_second": 1000 },
+    { "name": "headroom", "seconds": 1800, "searches_per_second": 1300 },
+    { "name": "burst", "seconds": 30, "deadline_ms": 1000, "searches_per_second": 3000 },
+    { "name": "recovery", "seconds": 60, "searches_per_second": 1000 },
+    {
+      "name": "mixed-soak",
+      "seconds": 7200,
+      "searches_per_second": 1000,
+      "ingestion_batches_per_second": 20,
+      "reconciliations_per_second": 5,
+      "invalidations_per_second": 2
+    }
+  ]
+}

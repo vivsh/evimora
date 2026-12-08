@@ -30,3 +30,34 @@ jobs:
         run: cargo test --manifest-path evaluations/memory/Cargo.toml
       - name: Package
         run: cargo package
+  postgres-live:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.6-pg17-bookworm
+        env:
+          POSTGRES_USER: evimora
+          POSTGRES_PASSWORD: evimora-test
+          POSTGRES_DB: evimora_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U evimora -d evimora_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      MEMORY_POSTGRES_DATABASE_URL: postgres://evimora:evimora-test@127.0.0.1:5432/evimora_test
+      EVIMORA_EVAL_DATABASE_URL: postgres://evimora:evimora-test@127.0.0.1:5432/evimora_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Enable pgvector
+        run: docker exec '${{ job.services.postgres.id }}' psql -U evimora -d evimora_test -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector'
+      - name: Live storage and recall
+        run: cargo test --all-features -- --include-ignored
+      - name: Live retrieval evaluator
+        env:
+          EVIMORA_EVAL_DESTRUCTIVE_FIXTURE: '1'
+        run: cargo test --locked --manifest-path evaluations/memory/Cargo.toml -- --include-ignored

@@ -144,7 +144,10 @@ impl HnswComparator {
         let mut exact_latencies = Vec::new();
         let mut hnsw_latencies = Vec::new();
         let mut cases = Vec::with_capacity(queries.len());
-        for query in queries {
+        for (index, query) in queries.iter().enumerate() {
+            if index != 0 {
+                self.validate_plans(query, dimensions, options).await?;
+            }
             let measured = self.measure_query(query, dimensions, options).await?;
             exact_latencies.extend(measured.exact_latencies);
             hnsw_latencies.extend(measured.hnsw_latencies);
@@ -212,7 +215,7 @@ impl HnswComparator {
     ) -> Result<JsonValue, EvaluationError> {
         let mut transaction = self.pool.begin().await?;
         configure_path(&mut transaction, path, options).await?;
-        let sql = format!("EXPLAIN (FORMAT JSON) {}", search_sql(dimensions));
+        let sql = format!("EXPLAIN (FORMAT JSON) {}", search_sql(dimensions, path));
         let vector = query_vector(query)?;
         let plan = bind_query(&sql, query, &vector, options.k)
             .scalar(&mut transaction)
@@ -284,7 +287,7 @@ impl HnswComparator {
     ) -> Result<Execution, EvaluationError> {
         let mut transaction = self.pool.begin().await?;
         configure_path(&mut transaction, path, options).await?;
-        let sql = search_sql(dimensions);
+        let sql = search_sql(dimensions, path);
         let vector = query_vector(query)?;
         let started = Instant::now();
         let ids = bind_query(&sql, query, &vector, options.k)
@@ -380,13 +383,21 @@ async fn set_local(
     Ok(())
 }
 
-fn search_sql(dimensions: usize) -> String {
-    format!(
-        "SELECT id FROM evimora_memories \
-         WHERE user_key = :user_key AND agent_key = :agent_key AND stale = FALSE \
-         AND current_for_retrieval = TRUE \
-         ORDER BY embedding::vector({dimensions}) <=> :embedding::vector({dimensions}), id LIMIT :limit"
-    )
+/// Uses distance-only ordering for HNSW index admission and orders its returned K by ID on ties.
+fn search_sql(dimensions: usize, path: SearchPath) -> String {
+    let candidates = format!(
+        "SELECT id, embedding::vector({dimensions}) <=> :embedding::vector({dimensions}) AS distance \
+         FROM evimora_memories WHERE user_key = :user_key AND agent_key = :agent_key \
+         AND stale = FALSE AND current_for_retrieval = TRUE"
+    );
+    match path {
+        SearchPath::Exact => format!(
+            "SELECT id FROM ({candidates} ORDER BY distance, id LIMIT :limit) nearest ORDER BY distance, id"
+        ),
+        SearchPath::Hnsw => format!(
+            "SELECT id FROM ({candidates} ORDER BY distance LIMIT :limit) nearest ORDER BY distance, id"
+        ),
+    }
 }
 
 fn bind_query(sql: &str, query: &HnswQuery, vector: &str, k: u32) -> db::RawQuery {

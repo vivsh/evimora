@@ -283,6 +283,9 @@ belongs to the configured reconciler.
 
 `search_with(&scope, request)` controls current/history, valid time, recorded
 knowledge time, entity filters, channel weights and explicit reranking.
+Ordinary hybrid queries search current valid claims without admitting candidates
+solely because of their dates. An explicit reference time, recognized date
+expression, or time-only request enables temporal ranking when its weight is positive.
 Stores must reject unsupported semantics. Complete unresolved conflict groups
 can exceed the ordinary result limit.
 

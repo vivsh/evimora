@@ -24,9 +24,11 @@ pub(crate) async fn hybrid_search<C: crate::MemoryContent>(
     let (user_key, agent_key) = scope;
     let pool = repository.pool();
     let mut transaction = pool.begin().await?;
-    db::query("SET LOCAL hnsw.iterative_scan = 'strict_order'")
-        .execute(&mut transaction)
-        .await?;
+    if request.weights.vector > 0.0 && embedding.is_some() {
+        db::query("SET LOCAL hnsw.iterative_scan = 'strict_order'")
+            .execute(&mut transaction)
+            .await?;
+    }
     let hot_projection =
         projection_is_current(&mut transaction, user_key, agent_key, &request.timeline).await?;
     let context = CandidateContext {
@@ -195,9 +197,10 @@ fn lexical_sql(filter: &str) -> String {
 
 fn vector_sql(filter: &str, dimensions: i32) -> String {
     format!(
-        "(SELECT 'vector', memory.id, ROW_NUMBER() OVER (ORDER BY memory.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions})), memory.id)::bigint \
-         FROM evimora_memories memory WHERE {filter} \
-         ORDER BY memory.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions})), memory.id LIMIT :limit)"
+        "(SELECT 'vector', nearest.id, ROW_NUMBER() OVER (ORDER BY nearest.distance, nearest.id)::bigint \
+         FROM (SELECT memory.id, memory.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions})) AS distance \
+               FROM evimora_memories memory WHERE {filter} \
+               ORDER BY distance, memory.id LIMIT :limit) nearest)"
     )
 }
 
@@ -353,17 +356,22 @@ fn reciprocal_rank_fusion(
     let mut scores = BTreeMap::<Uuid, f64>::new();
     for (weight, channel) in channels {
         for (position, id) in channel.into_iter().enumerate() {
-            let rank = position as u32 + 1;
-            *scores.entry(id).or_default() += weight / f64::from(reciprocal_rank_k + rank);
+            let denominator = f64::from(reciprocal_rank_k) + position as f64 + 1.0;
+            *scores.entry(id).or_default() += weight / denominator;
         }
     }
-    let mut ranked = scores.into_iter().collect::<Vec<_>>();
-    ranked.sort_by(|(left_id, left_score), (right_id, right_score)| {
+    let compare = |(left_id, left_score): &(Uuid, f64), (right_id, right_score): &(Uuid, f64)| {
         right_score
             .total_cmp(left_score)
             .then_with(|| left_id.cmp(right_id))
-    });
-    ranked.truncate(limit as usize);
+    };
+    let mut ranked = scores.into_iter().collect::<Vec<_>>();
+    let limit = limit as usize;
+    if ranked.len() > limit {
+        ranked.select_nth_unstable_by(limit, compare);
+        ranked.truncate(limit);
+    }
+    ranked.sort_unstable_by(compare);
     ranked
 }
 
@@ -410,17 +418,17 @@ async fn hydrate_results<C: crate::MemoryContent>(
 /// Converts fully hydrated rows into ordered public search results.
 fn assemble_results<C: crate::MemoryContent>(
     ranked: Vec<(Uuid, f64)>,
-    memories: BTreeMap<Uuid, MemoryRow>,
+    mut memories: BTreeMap<Uuid, MemoryRow>,
     annotations: BTreeMap<Uuid, (u32, Vec<MemoryId>)>,
 ) -> Result<Vec<SearchResult<MemoryId, EvidenceId, C>>, PostgresStoreError> {
     let mut results = Vec::with_capacity(ranked.len());
     for (id, score) in ranked {
-        let row = memories.get(&id).ok_or_else(|| {
+        let row = memories.remove(&id).ok_or_else(|| {
             PostgresStoreError::InvalidStoredData("candidate memory disappeared".to_owned())
         })?;
         let (support_count, conflicts) = annotations.get(&id).cloned().unwrap_or((1, Vec::new()));
         results.push(SearchResult {
-            memory: memory_from_row(row.clone())?,
+            memory: memory_from_row(row)?,
             score,
             rerank_score: None,
             support_count,

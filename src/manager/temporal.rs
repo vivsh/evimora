@@ -1,7 +1,7 @@
 use crate::{ClaimView, SearchRequest, SearchTimeline, ValidTime};
 use chrono::{DateTime, Utc};
 
-/// Resolves simple relative/date expressions only when the caller supplied no explicit timeline.
+/// Resolves simple relative/date expressions and skips time-only candidates for ordinary queries.
 pub(super) fn analyze_temporal_query(request: &mut SearchRequest, now: DateTime<Utc>) {
     if request.timeline != SearchTimeline::default() {
         return;
@@ -21,6 +21,13 @@ pub(super) fn analyze_temporal_query(request: &mut SearchRequest, now: DateTime<
     {
         request.timeline.valid_time = ValidTime::At(at);
     }
+    if request.timeline == SearchTimeline::default()
+        && (request.weights.lexical > 0.0
+            || request.weights.vector > 0.0
+            || request.weights.entity > 0.0)
+    {
+        request.weights.temporal = 0.0;
+    }
     request.timeline.reference_time = Some(match request.timeline.valid_time {
         ValidTime::At(at) | ValidTime::Before(at) | ValidTime::After(at) => at,
         ValidTime::Between { start, .. } => start,
@@ -37,3 +44,7 @@ fn date_in_query(text: &str) -> Option<DateTime<Utc>> {
             .map(|date| date.and_utc())
     })
 }
+
+#[cfg(test)]
+#[path = "tests/temporal.rs"]
+mod tests;

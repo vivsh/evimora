@@ -30,7 +30,7 @@ pub enum EvaluationError {
     #[error("evaluation JSON operation failed: {0}")]
     Json(#[from] serde_json::Error),
     /// Evimora rejected ingestion, reconciliation, or retrieval.
-    #[error(" E memory operation failed: {0}")]
+    #[error("memory operation failed: {0}")]
     Memory(#[from] evimora::MemoryManagerError<evimora::postgres::PostgresStoreError>),
     /// The optional PostgreSQL evidence store rejected an operation.
     #[error(transparent)]
@@ -41,6 +41,9 @@ pub enum EvaluationError {
     /// PostgreSQL or pgvector execution failed.
     #[error("PostgreSQL evaluation failed: {0}")]
     Database(#[from] mool::DbError),
+    /// A live workload found a violation of the scoped retrieval contract.
+    #[error("load benchmark invariant failed: {0}")]
+    LoadInvariant(&'static str),
     /// PostgreSQL used a plan that cannot prove the requested comparison path.
     #[error("unexpected PostgreSQL plan for {mode}: {message}")]
     UnexpectedPlan {

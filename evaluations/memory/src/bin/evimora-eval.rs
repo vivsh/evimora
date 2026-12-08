@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use argh::FromArgs;
 use evimora_eval::{
     BaselineOptions, DatasetKind, EvaluationRun, EvidenceGranularity, HnswComparator,
-    HnswComparisonOptions, HnswQuery, datasets, run_baseline, score_retrieval,
+    HnswComparisonOptions, HnswQuery, LoadFixture, LoadRun, ReplayStep, datasets, default_replay,
+    run_baseline, run_load, run_replay, score_retrieval,
 };
 
 /// Normalize and score Evimora memory evaluations.
@@ -20,6 +21,47 @@ enum Command {
     Baseline(BaselineArgs),
     Score(ScoreArgs),
     Hnsw(HnswArgs),
+    Replay(ReplayArgs),
+    Load(LoadArgs),
+}
+
+/// Replay evidence changes in order and compare final context quality.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "replay")]
+struct ReplayArgs {
+    /// postgreSQL URL with pgvector preinstalled
+    #[argh(option)]
+    database_url: String,
+    /// JSON array of replay steps; defaults to the built-in regression cases
+    #[argh(option)]
+    fixture: Option<PathBuf>,
+    /// replay report output JSON file
+    #[argh(option)]
+    output: PathBuf,
+    /// use local FastEmbed with this cache directory; requires the fastembed feature
+    #[argh(option)]
+    fastembed_cache: Option<PathBuf>,
+}
+
+/// Measure fixed-rate search and write traffic through Evimora's public API.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "load")]
+struct LoadArgs {
+    /// postgreSQL URL with pgvector preinstalled
+    #[argh(option)]
+    database_url: String,
+    /// JSON scope distribution and deterministic seed
+    #[argh(option)]
+    fixture: PathBuf,
+    /// JSON request schedule and resource bounds
+    #[argh(option)]
+    run: PathBuf,
+    /// load report output JSON file
+    #[argh(option)]
+    output: PathBuf,
+    /// use local FastEmbed with this cache directory; requires the fastembed feature
+    #[argh(option)]
+    fastembed_cache: Option<PathBuf>,
 }
 
 /// Run the deterministic no-provider Evimora retrieval baseline.
@@ -119,7 +161,41 @@ async fn main() -> Result<(), evimora_eval::EvaluationError> {
         Command::Baseline(args) => baseline(args).await,
         Command::Score(args) => score(args).await,
         Command::Hnsw(args) => hnsw(args).await,
+        Command::Replay(args) => replay(args).await,
+        Command::Load(args) => load(args).await,
     }
+}
+
+async fn replay(args: ReplayArgs) -> Result<(), evimora_eval::EvaluationError> {
+    let steps: Vec<ReplayStep> = match args.fixture {
+        Some(path) => read_json(path).await?,
+        None => default_replay()?,
+    };
+    let report = match args.fastembed_cache {
+        #[cfg(feature = "fastembed")]
+        Some(cache) => {
+            evimora_eval::run_fastembed_replay(&args.database_url, &steps, cache).await?
+        }
+        #[cfg(not(feature = "fastembed"))]
+        Some(_) => return Err(configuration("FastEmbed requires --features fastembed")),
+        None => run_replay(&args.database_url, &steps).await?,
+    };
+    write_json(args.output, &report).await
+}
+
+async fn load(args: LoadArgs) -> Result<(), evimora_eval::EvaluationError> {
+    let fixture: LoadFixture = read_json(args.fixture).await?;
+    let run: LoadRun = read_json(args.run).await?;
+    let report = match args.fastembed_cache {
+        #[cfg(feature = "fastembed")]
+        Some(cache) => {
+            evimora_eval::run_fastembed_load(&args.database_url, fixture, run, cache).await?
+        }
+        #[cfg(not(feature = "fastembed"))]
+        Some(_) => return Err(configuration("FastEmbed requires --features fastembed")),
+        None => run_load(&args.database_url, fixture, run).await?,
+    };
+    write_json(args.output, &report).await
 }
 
 async fn baseline(args: BaselineArgs) -> Result<(), evimora_eval::EvaluationError> {

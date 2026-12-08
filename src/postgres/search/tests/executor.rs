@@ -9,9 +9,77 @@ use super::super::*;
 const FIXTURE_USER: &str = "relation-work-user";
 const FIXTURE_AGENT: &str = "relation-work-agent";
 
+/// The production vector candidate window ranks at most the scoped top-K in native ID order.
+#[tokio::test]
+#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with PostgreSQL and pgvector"]
+async fn vector_candidate_plan_ranks_only_the_scoped_top_k() {
+    let (mut pool, schema) = relation_test_pool().await;
+    seed_vector_candidates(&pool).await;
+    let mut request = SearchRequest::new("fixture").unwrap();
+    request.weights.lexical = 0.0;
+    request.candidate_limit = 5;
+    let embedding = Embedding::new(vec![1.0, 0.0, 0.0]).unwrap();
+    let plan = CandidatePlan::new(&request, Some(&embedding), 3, true);
+    let bind = |sql: &str| {
+        let query = plan
+            .bind(
+                db::query(sql),
+                FIXTURE_USER,
+                FIXTURE_AGENT,
+                &request,
+                Some(&embedding),
+                "simple",
+            )
+            .unwrap();
+        bind_timeline(query, &request.timeline)
+    };
+    let sql = plan.sql();
+    let rows = bind(&sql)
+        .all::<(String, Uuid, i64)>(&mut pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+        [2, 4, 6, 8, 10].map(Uuid::from_u128)
+    );
+    let explain = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) {sql}");
+    let json = bind(&explain).scalar::<JsonValue>(&mut pool).await.unwrap();
+    let root = &json[0]["Plan"];
+    let window = find_plan_node(root, "WindowAgg").unwrap();
+    let limit = find_plan_node(window, "Limit").unwrap();
+    assert_eq!(limit["Actual Rows"].as_f64(), Some(5.0));
+    execute_sql(&pool, &format!("DROP SCHEMA {schema} CASCADE")).await;
+}
+
+/// Seeds equal-distance and out-of-scope candidates to exercise top-K tie ordering.
+async fn seed_vector_candidates(pool: &db::DbPool) {
+    execute_sql(
+        pool,
+        "CREATE TABLE evimora_memories (
+            id UUID PRIMARY KEY, user_key TEXT NOT NULL, agent_key TEXT NOT NULL,
+            stale BOOLEAN NOT NULL, current_for_retrieval BOOLEAN NOT NULL,
+            event_at TIMESTAMPTZ, valid_from TIMESTAMPTZ, valid_until TIMESTAMPTZ,
+            embedding vector(3) NOT NULL
+        )",
+    )
+    .await;
+    db::query(
+        "INSERT INTO evimora_memories
+         SELECT ('00000000-0000-0000-0000-' || lpad(to_hex(n), 12, '0'))::UUID,
+                CASE WHEN n % 2 = 0 THEN :user_key ELSE 'elsewhere' END,
+                :agent_key, FALSE, TRUE, NULL, NULL, NULL, '[1,0,0]'::vector(3)
+           FROM generate_series(1, 1000) AS n",
+    )
+    .bind("user_key", FIXTURE_USER)
+    .bind("agent_key", FIXTURE_AGENT)
+    .execute(&mut pool.clone())
+    .await
+    .unwrap();
+}
+
 /// Verifies a reverse-ordered chain reaches the edge sentinel without closing the component.
 #[tokio::test]
-#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with PostgreSQL 17"]
+#[ignore = "requires MEMORY_POSTGRES_DATABASE_URL with PostgreSQL"]
 async fn recursive_edge_sentinel_bounds_executor_work() {
     let (mut pool, schema_name) = relation_test_pool().await;
     create_relation_tables(&pool).await;
@@ -32,7 +100,7 @@ async fn recursive_edge_sentinel_bounds_executor_work() {
         .unwrap();
     let recursive_rows = recursive_union_rows(&plan).unwrap();
     assert!(
-        recursive_rows <= edge_limit as u64 * 2 + 1,
+        recursive_rows <= edge_limit as f64 * 2.0 + 1.0,
         "recursive union produced {recursive_rows} rows for edge sentinel {edge_limit}"
     );
     execute_sql(&pool, &format!("DROP SCHEMA {schema_name} CASCADE")).await;
@@ -52,10 +120,10 @@ fn bound_relation_query(sql: &str, ids: Vec<Uuid>, edge_limit: i64) -> db::RawQu
 }
 
 /// Finds the recursive executor node and returns its emitted row count.
-fn recursive_union_rows(plan: &JsonValue) -> Option<u64> {
+fn recursive_union_rows(plan: &JsonValue) -> Option<f64> {
     find_plan_node(plan.get(0)?.get("Plan")?, "Recursive Union")?
         .get("Actual Rows")?
-        .as_u64()
+        .as_f64()
 }
 
 /// Recursively locates one PostgreSQL plan node by its stable node type.

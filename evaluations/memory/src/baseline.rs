@@ -69,14 +69,9 @@ pub async fn run_baseline(
     if dataset.groups.is_empty() {
         return Err(configuration("baseline dataset contains no histories"));
     }
-    let database = EvaluationDatabase::create(database_url).await?;
+    let database = EvaluationDatabase::create(database_url, &memory_profile(), 8).await?;
     let outcome = execute(&database, dataset, options).await;
-    let cleanup = database.cleanup().await;
-    match (outcome, cleanup) {
-        (Ok(report), Ok(())) => Ok(report),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
+    database.finish(outcome).await
 }
 
 fn validate_options(options: &BaselineOptions) -> Result<(), EvaluationError> {
@@ -204,7 +199,14 @@ impl EmbeddingProvider for HashEmbedder {
 }
 
 fn hash_embedding(text: &str) -> Result<Embedding, ProviderError> {
-    let mut vector = vec![0.0_f32; DIMENSIONS];
+    hash_embedding_with_dimensions(text, DIMENSIONS)
+}
+
+pub(crate) fn hash_embedding_with_dimensions(
+    text: &str,
+    dimensions: usize,
+) -> Result<Embedding, ProviderError> {
+    let mut vector = vec![0.0_f32; dimensions];
     for token in text.split(|character: char| !character.is_alphanumeric()) {
         add_token(&mut vector, token);
     }
@@ -237,14 +239,18 @@ fn provider_error(message: impl Into<String>) -> ProviderError {
     ProviderError::new("baseline_input", message, false)
 }
 
-struct EvaluationDatabase {
+pub(crate) struct EvaluationDatabase {
     admin: db::DbPool,
-    pool: db::DbPool,
+    pub(crate) pool: db::DbPool,
     schema: String,
 }
 
 impl EvaluationDatabase {
-    async fn create(database_url: &str) -> Result<Self, EvaluationError> {
+    pub(crate) async fn create(
+        database_url: &str,
+        profile: &MemoryProfile,
+        connections: u32,
+    ) -> Result<Self, EvaluationError> {
         let mut conf = db::DbConf::from_url(database_url)?;
         conf.min_connections = 0;
         conf.max_connections = 1;
@@ -254,7 +260,7 @@ impl EvaluationDatabase {
         db::query(&format!("CREATE SCHEMA {schema}"))
             .execute(&mut admin)
             .await?;
-        match prepare_pool(database_url, &schema).await {
+        match prepare_pool(database_url, &schema, profile, connections).await {
             Ok(pool) => Ok(Self {
                 admin,
                 pool,
@@ -267,21 +273,26 @@ impl EvaluationDatabase {
         }
     }
 
-    async fn cleanup(mut self) -> Result<(), EvaluationError> {
+    pub(crate) async fn finish<T>(
+        mut self,
+        outcome: Result<T, EvaluationError>,
+    ) -> Result<T, EvaluationError> {
         drop(self.pool);
-        db::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+        let cleanup = db::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
             .execute(&mut self.admin)
-            .await?;
-        Ok(())
+            .await;
+        let value = outcome?;
+        cleanup?;
+        Ok(value)
     }
 
-    async fn postgres_version(&self) -> Result<String, EvaluationError> {
+    pub(crate) async fn postgres_version(&self) -> Result<String, EvaluationError> {
         Ok(db::query("SELECT version()")
             .scalar(&mut self.pool.clone())
             .await?)
     }
 
-    async fn pgvector_version(&self) -> Result<String, EvaluationError> {
+    pub(crate) async fn pgvector_version(&self) -> Result<String, EvaluationError> {
         Ok(
             db::query("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
                 .scalar(&mut self.pool.clone())
@@ -290,17 +301,22 @@ impl EvaluationDatabase {
     }
 }
 
-async fn prepare_pool(database_url: &str, schema: &str) -> Result<db::DbPool, EvaluationError> {
+async fn prepare_pool(
+    database_url: &str,
+    schema: &str,
+    profile: &MemoryProfile,
+    connections: u32,
+) -> Result<db::DbPool, EvaluationError> {
     let mut conf = db::DbConf::from_url(database_url)?;
     let mut url = url::Url::parse(&conf.url).map_err(|error| configuration(error.to_string()))?;
     url.query_pairs_mut()
         .append_pair("options[search_path]", &format!("{schema},public"));
     conf.url = url.into();
     conf.min_connections = 0;
-    conf.max_connections = 8;
+    conf.max_connections = connections;
     conf.lazy = false;
     let mut pool = db::DbPool::from_conf(&conf).await?;
-    apply_migration(&mut pool).await?;
+    apply_migration(&mut pool, profile).await?;
     Ok(pool)
 }
 
@@ -310,16 +326,19 @@ async fn drop_schema(admin: &db::DbPool, schema: &str) {
         .await;
 }
 
-async fn apply_migration(pool: &mut db::DbPool) -> Result<(), EvaluationError> {
-    for statement in migration_sql()? {
+async fn apply_migration(
+    pool: &mut db::DbPool,
+    profile: &MemoryProfile,
+) -> Result<(), EvaluationError> {
+    for statement in migration_sql(profile)? {
         db::query(&statement).execute(pool).await?;
     }
     Ok(())
 }
 
-fn migration_sql() -> Result<Vec<String>, EvaluationError> {
+fn migration_sql(profile: &MemoryProfile) -> Result<Vec<String>, EvaluationError> {
     let schema = mool::schema()
-        .extend(memory_schema(memory_profile()))
+        .extend(memory_schema(profile.clone()))
         .build()
         .map_err(|error| configuration(error.to_string()))?;
     let planner = mool::gaman::core::OfflinePlanner::new(mool::gaman::core::Dialect::Postgres);

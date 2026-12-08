@@ -6,8 +6,11 @@
 
 mod baseline;
 mod error;
+mod fixtures;
 mod hnsw;
+mod load;
 mod model;
+mod replay;
 mod runner;
 mod score;
 
@@ -19,9 +22,20 @@ pub use error::EvaluationError;
 pub use hnsw::{
     HnswCase, HnswComparator, HnswComparison, HnswComparisonOptions, HnswQuery, LatencyDistribution,
 };
+#[cfg(feature = "fastembed")]
+pub use load::run_fastembed_load;
+pub use load::{
+    LatencyPercentiles, LoadFixture, LoadPhase, LoadReport, LoadRun, OperationReport, PhaseReport,
+    ScopeBand, run_load,
+};
 pub use model::{
     DatasetKind, EvaluationDataset, EvaluationEvidence, EvaluationGroup, EvaluationQuestion,
     EvaluationRun, EvaluationRunManifest, EvidenceGranularity, QuestionObservation, RetrievedClaim,
+};
+#[cfg(feature = "fastembed")]
+pub use replay::run_fastembed_replay;
+pub use replay::{
+    ReplayObservation, ReplayPolicy, ReplayReport, ReplayStep, default_replay, run_replay,
 };
 pub use runner::{EvaluationRunner, EvaluationRunnerBuilder};
 pub use score::{CategoryScore, RetrievalScore, score_retrieval};
